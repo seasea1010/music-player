@@ -80,17 +80,20 @@ jobs:
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
 
   desktop:
-    name: desktop (${{ matrix.target }})
+    # Mac は arm64 / x86_64 を 1 ジョブで順にビルドする。
+    # macOS runner は同時実行枠が少なく、2 ジョブに分けると片方が
+    # キュー待ちのままキャンセルされることがあったため。
+    name: desktop (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            label: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
           - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
+            label: aarch64-apple-darwin + x86_64-apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -98,102 +101,122 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: "1.101.0"
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
-          key: ${{ matrix.target }}
+          key: ${{ matrix.label }}
       # sidecar はピン留め＋SHA256 検証付きの取得スクリプト経由でのみ入れる。
       # Windows でも Git Bash で動くよう shell: bash を明示する
       # （スクリプト側は python3 が使えなければ unzip / tar に落ちる）。
       - name: yt-dlp / ffmpeg sidecar を取得
         shell: bash
         run: |
-          bash scripts/fetch-ytdlp.sh --target ${{ matrix.target }}
-          bash scripts/fetch-ffmpeg.sh --target ${{ matrix.target }}
+          for target in ${{ matrix.targets }}; do
+            bash scripts/fetch-ytdlp.sh --target "$target"
+            bash scripts/fetch-ffmpeg.sh --target "$target"
+          done
       - name: sidecar の動作確認
         shell: bash
         run: |
-          target="${{ matrix.target }}"
-          case "$target" in
-            *-pc-windows-*) ext=".exe" ;;
-            *) ext="" ;;
-          esac
-          ytdlp="src-tauri/binaries/yt-dlp-${target}${ext}"
-          ffmpeg="src-tauri/binaries/ffmpeg-${target}${ext}"
-          # 存在と最低限のサイズは全 target で確認する（空・切り詰め検出）
-          for bin in "$ytdlp" "$ffmpeg"; do
-            test -s "$bin"
-            size=$(wc -c < "$bin")
-            echo "$bin: $size bytes"
-            if [ "$size" -lt 1000000 ]; then
-              echo "sidecar が小さすぎます: $bin ($size bytes)" >&2
-              exit 1
+          for target in ${{ matrix.targets }}; do
+            case "$target" in
+              *-pc-windows-*) ext=".exe" ;;
+              *) ext="" ;;
+            esac
+            ytdlp="src-tauri/binaries/yt-dlp-${target}${ext}"
+            ffmpeg="src-tauri/binaries/ffmpeg-${target}${ext}"
+            # 存在と最低限のサイズは全 target で確認する（空・切り詰め検出）
+            for bin in "$ytdlp" "$ffmpeg"; do
+              test -s "$bin"
+              size=$(wc -c < "$bin")
+              echo "$bin: $size bytes"
+              if [ "$size" -lt 1000000 ]; then
+                echo "sidecar が小さすぎます: $bin ($size bytes)" >&2
+                exit 1
+              fi
+            done
+            if [ "$target" = "x86_64-apple-darwin" ]; then
+              # macos-latest は arm64 runner で、x86_64 用 ffmpeg は
+              # そのままでは実行できない（Rosetta 前提にしない）。
+              # この target は存在＋サイズ確認までに留める。
+              echo "x86_64-apple-darwin は実行確認を省略（arm64 runner のため）"
+            else
+              # 実行できる target では握り潰さず、失敗したら落とす
+              "$ytdlp" --version
+              "$ffmpeg" -version
             fi
           done
-          if [ "$target" = "x86_64-apple-darwin" ]; then
-            # macos-latest は arm64 runner で、x86_64 用 ffmpeg は
-            # そのままでは実行できない（Rosetta 前提にしない）。
-            # この target は存在＋サイズ確認までに留める。
-            echo "x86_64-apple-darwin は実行確認を省略（arm64 runner のため）"
-          else
-            # 実行できる target では握り潰さず、失敗したら落とす
-            "$ytdlp" --version
-            "$ffmpeg" -version
-          fi
       - name: Tauri CLI を入れる
         run: cargo install tauri-cli --version "=2.13.1" --locked
       - name: ビルド
         working-directory: src-tauri
+        shell: bash
         # "--" 以降は cargo へ転送される（--locked でロック固定）
-        run: cargo tauri build --target ${{ matrix.target }} -- --locked
+        run: |
+          for target in ${{ matrix.targets }}; do
+            echo "=== build $target ==="
+            cargo tauri build --target "$target" -- --locked
+          done
       - name: Mac の .app を zip 化
         if: startsWith(matrix.os, 'macos')
         shell: bash
         run: |
           # upload-artifact に .app ディレクトリを直接渡すと中身が
           # 展開されてしまうので、zip に固めてから上げる
-          bundle="src-tauri/target/${{ matrix.target }}/release/bundle"
-          cd "$bundle/macos"
-          found=0
-          for app in *.app; do
-            [ -d "$app" ] || continue
-            ditto -c -k --keepParent "$app" "../${app}.zip"
-            found=1
+          for target in ${{ matrix.targets }}; do
+            bundle="src-tauri/target/${target}/release/bundle"
+            found=0
+            for app in "$bundle"/macos/*.app; do
+              [ -d "$app" ] || continue
+              ditto -c -k --keepParent "$app" "$bundle/$(basename "$app").zip"
+              found=1
+            done
+            if [ "$found" -ne 1 ]; then
+              echo ".app が見つかりません: $bundle/macos" >&2
+              exit 1
+            fi
           done
-          if [ "$found" -ne 1 ]; then
-            echo ".app が見つかりません: $bundle/macos" >&2
-            exit 1
-          fi
       - name: 成果物の存在確認
         shell: bash
         run: |
-          bundle="src-tauri/target/${{ matrix.target }}/release/bundle"
-          case "${{ matrix.target }}" in
-            *-pc-windows-*)
-              ls -l "$bundle"/nsis/*-setup.exe "$bundle"/msi/*.msi
-              ;;
-            *-apple-darwin)
-              ls -l "$bundle"/dmg/*.dmg "$bundle"/*.app.zip
-              ;;
-          esac
+          for target in ${{ matrix.targets }}; do
+            bundle="src-tauri/target/${target}/release/bundle"
+            case "$target" in
+              *-pc-windows-*)
+                ls -l "$bundle"/nsis/*-setup.exe "$bundle"/msi/*.msi
+                ;;
+              *-apple-darwin)
+                ls -l "$bundle"/dmg/*.dmg "$bundle"/*.app.zip
+                ;;
+            esac
+          done
       - name: 成果物をアップロード（Windows）
         if: startsWith(matrix.os, 'windows')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: music-player-${{ matrix.target }}
+          name: music-player-x86_64-pc-windows-msvc
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
           if-no-files-found: error
-      - name: 成果物をアップロード（Mac）
+      - name: 成果物をアップロード（Mac arm64）
         if: startsWith(matrix.os, 'macos')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: music-player-${{ matrix.target }}
+          name: music-player-aarch64-apple-darwin
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/*.app.zip
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/aarch64-apple-darwin/release/bundle/*.app.zip
+          if-no-files-found: error
+      - name: 成果物をアップロード（Mac x86_64）
+        if: startsWith(matrix.os, 'macos')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: music-player-x86_64-apple-darwin
+          path: |
+            src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/x86_64-apple-darwin/release/bundle/*.app.zip
           if-no-files-found: error
 
   android:
