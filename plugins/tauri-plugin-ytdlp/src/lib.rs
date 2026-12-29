@@ -101,7 +101,7 @@ impl<R: Runtime> YtDlp<R> {
         #[cfg(target_os = "android")]
         {
             self.handle
-                .run_mobile_plugin::<_, serde_json::Value>(
+                .run_mobile_plugin::<serde_json::Value>(
                     "cancel",
                     CancelArgs { process_id },
                 )
