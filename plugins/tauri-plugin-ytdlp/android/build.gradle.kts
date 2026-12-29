@@ -10,8 +10,8 @@ android {
     defaultConfig {
         minSdk = 24
         // youtubedl-android のネイティブライブラリ（Python / ffmpeg）を
-        // そのまま展開させるために必要。アプリ側 Manifest でも
-        // android:extractNativeLibs="true" を付けること（docs 参照）。
+        // そのまま展開させるために必要。アプリ側 build.gradle.kts でも
+        // packaging { jniLibs { useLegacyPackaging = true } } を付けること（docs 参照）。
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }

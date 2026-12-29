@@ -148,8 +148,10 @@ implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid"
 （Actions でも毎回生成する）。生成直後に以下を当てる。
 Actions ワークフローではスクリプトで自動適用している。
 
-1. **extractNativeLibs**: アプリ側 `AndroidManifest.xml` の `<application>` に
-   `android:extractNativeLibs="true"` を付ける。
+1. **legacy packaging**: アプリ側 `app/build.gradle.kts` の `android {}` に
+   `packaging { jniLibs { useLegacyPackaging = true } }` を入れる
+   （Manifest の `android:extractNativeLibs="true"` 相当。AGP 9 は Manifest への
+   明示指定をエラーにするため、こちらで指定する）。
    youtubedl-android のネイティブライブラリ（Python / ffmpeg）を
    実行可能な形で展開するために必須。
 2. **平文 HTTP の許可**: UI は `http://127.0.0.1:<port>/` を開くため、

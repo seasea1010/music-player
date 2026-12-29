@@ -93,7 +93,7 @@ cargo tauri android build --apk --target aarch64
 ```
 
 `gen/android` 生成後に必要な手当て（Manifest の
-`extractNativeLibs`、127.0.0.1 / localhost のみ平文 HTTP を許可する
+legacy packaging（`useLegacyPackaging`）、127.0.0.1 / localhost のみ平文 HTTP を許可する
 networkSecurityConfig、arm64-v8a の abiFilters、adaptive アイコン）は
 `.github/workflows/build.yml` の android ジョブが自動で行う。
 手元ビルドでも同じ手当てが要る。詳細は `docs/android-ytdlp.md`。

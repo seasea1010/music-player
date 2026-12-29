@@ -276,7 +276,9 @@ jobs:
               fail("network_security_config の base-config が cleartext 禁止になっていません")
 
           # --- AndroidManifest.xml -------------------------------------------
-          # - extractNativeLibs="true"（youtubedl-android の Python/ffmpeg 展開用）
+          # - extractNativeLibs は Manifest に書かない（AGP 9 が明示指定をエラーにする）。
+          #   代わりに下の gradle パッチで packaging.jniLibs.useLegacyPackaging=true にする
+          #   （youtubedl-android の Python/ffmpeg 展開用）
           # - networkSecurityConfig で上記 XML を指す
           # - usesCleartextTraffic はプレースホルダ含め属性ごと除去する
           #   （平文許可は network_security_config のドメイン単位だけに絞る）
@@ -284,6 +286,7 @@ jobs:
           manifest = base / "app/src/main/AndroidManifest.xml"
           text = manifest.read_text(encoding="utf-8")
           text = re.sub(r'\s+android:usesCleartextTraffic\s*=\s*"[^"]*"', "", text)
+          text = re.sub(r'\s+android:extractNativeLibs\s*=\s*"[^"]*"', "", text)
 
           match = re.search(r"<application\b[^>]*>", text, re.S)
           if not match:
@@ -297,7 +300,6 @@ jobs:
                   return tag.rstrip()[:-2].rstrip() + f' android:{name}="{value}" />'
               return tag[:-1].rstrip() + f' android:{name}="{value}">'
 
-          tag = set_attr(tag, "extractNativeLibs", "true")
           tag = set_attr(tag, "networkSecurityConfig", "@xml/network_security_config")
           text = text[:match.start()] + tag + text[match.end():]
           manifest.write_text(text, encoding="utf-8")
@@ -305,15 +307,15 @@ jobs:
           # 適用後検証: 属性の重複・残存があれば落とす
           if "usesCleartextTraffic" in text:
               fail("AndroidManifest.xml に usesCleartextTraffic が残っています")
-          for name in ("extractNativeLibs", "networkSecurityConfig"):
+          for name in ("networkSecurityConfig",):
               count = text.count("android:" + name)
               if count != 1:
                   fail(f"AndroidManifest.xml の android:{name} が {count} 個あります（1 個のはず）")
           app_el = ET.fromstring(text).find("application")
           if app_el is None:
               fail("AndroidManifest.xml を XML として読めません（application 無し）")
-          if app_el.get(ANDROID_NS + "extractNativeLibs") != "true":
-              fail("extractNativeLibs が true になっていません")
+          if app_el.get(ANDROID_NS + "extractNativeLibs") is not None:
+              fail("extractNativeLibs が Manifest に残っています（AGP 9 でエラーになる）")
           if app_el.get(ANDROID_NS + "networkSecurityConfig") != "@xml/network_security_config":
               fail("networkSecurityConfig が想定値になっていません")
 
@@ -350,6 +352,15 @@ jobs:
               # compileSdk より大きい targetSdk はビルド不整合の元なので 36 に寄せる
               gtext = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 36", gtext, count=1)
 
+          # youtubedl-android の Python/ffmpeg 展開のため legacy packaging にする
+          # （Manifest の extractNativeLibs="true" 相当。AGP 9 は Manifest 明示をエラーにする）
+          if "useLegacyPackaging" not in gtext:
+              gtext = re.sub(
+                  r'(buildToolsVersion = "36.0.0"\n)',
+                  r'\1    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n',
+                  gtext,
+                  count=1,
+              )
           # arm64-v8a のみに絞って APK を小さくする
           if "abiFilters" not in gtext:
               if "defaultConfig {" not in gtext:
@@ -366,6 +377,8 @@ jobs:
               fail("compileSdk が 36 になっていません")
           if 'buildToolsVersion = "36.0.0"' not in gtext:
               fail("buildToolsVersion が 36.0.0 になっていません")
+          if "useLegacyPackaging = true" not in gtext:
+              fail("useLegacyPackaging が true になっていません")
 
           # --- アイコン --------------------------------------------------------
           icons = pathlib.Path("src-tauri/icons")

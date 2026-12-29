@@ -139,7 +139,8 @@ FFmpeg.getInstance().init(context)
 ```
 
 - 初回は展開に数秒かかる。コマンド側は latch で完了を待つ（実装済み）。
-- アプリ側 Manifest に `android:extractNativeLibs="true"` が必須
+- アプリ側 `app/build.gradle.kts` に `packaging { jniLibs { useLegacyPackaging = true } }` が必須
+  （Manifest の `extractNativeLibs="true"` 相当。AGP 9 は Manifest 明示をエラーにする）
   （ネイティブライブラリを実行可能な形で展開するため）。
   `tauri android init` 後の手当てとして android-ytdlp.md に記載済み。
 
