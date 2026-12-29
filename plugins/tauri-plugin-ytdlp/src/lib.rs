@@ -51,12 +51,23 @@ pub struct RunResponse {
 }
 
 /// プラグインのハンドル。Clone して axum 側のタスクへ渡せる。
-#[derive(Clone)]
+/// derive(Clone) だと R: Clone まで要求されてしまう（Wry は Clone でない）ため手書きする。
 pub struct YtDlp<R: Runtime> {
     #[cfg(target_os = "android")]
-    handle: PluginHandle<R>,
+    handle: std::sync::Arc<PluginHandle<R>>,
     #[cfg(not(target_os = "android"))]
     _marker: std::marker::PhantomData<fn() -> R>,
+}
+
+impl<R: Runtime> Clone for YtDlp<R> {
+    fn clone(&self) -> Self {
+        Self {
+            #[cfg(target_os = "android")]
+            handle: self.handle.clone(),
+            #[cfg(not(target_os = "android"))]
+            _marker: std::marker::PhantomData,
+        }
+    }
 }
 
 impl<R: Runtime> YtDlp<R> {
@@ -155,7 +166,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
             app.manage(YtDlp::<R> {
                 #[cfg(target_os = "android")]
-                handle,
+                handle: std::sync::Arc::new(handle),
                 #[cfg(not(target_os = "android"))]
                 _marker: std::marker::PhantomData,
             });

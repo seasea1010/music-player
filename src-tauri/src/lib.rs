@@ -13,6 +13,7 @@
 //!     （docs/android-ytdlp.md 参照）
 
 use std::net::TcpListener;
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 
 use player_core::AppConfig;
