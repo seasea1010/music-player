@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="music-player-token" content="__MUSIC_PLAYER_TOKEN__">
 <title>Music Player</title>
 <style>
   :root{
@@ -1135,6 +1136,15 @@ function saveDataMode(){
   return !!(c&&(c.saveData||/^(slow-)?2g$/.test(c.effectiveType||'')));
 }
 
+/* 起動時トークン: サーバーがHTML配信時に埋め込む。
+   API呼び出しはヘッダで送る（Origin無しPOST対策）。 */
+const API_TOKEN=(()=>{ const m=document.querySelector('meta[name="music-player-token"]');
+  const v=m?m.content:''; return /^[0-9a-f]{64}$/.test(v)?v:''; })();
+function authHeaders(extra){
+  const h=new Headers(extra||{});
+  if(API_TOKEN) h.set('X-Music-Player-Token',API_TOKEN);
+  return h;
+}
 async function fetchWithTimeout(url,opts,ms){
   const ctrl=('AbortController' in window)?new AbortController():null;
   const timer=ctrl?setTimeout(()=>ctrl.abort(),ms||60000):null;
@@ -1142,8 +1152,11 @@ async function fetchWithTimeout(url,opts,ms){
     if(opts.signal.aborted) ctrl.abort();
     else opts.signal.addEventListener('abort',()=>ctrl.abort(),{once:true});
   }
+  const merged=Object.assign({},opts,ctrl?{signal:ctrl.signal}:{});
+  if(typeof url==='string'&&url.startsWith('/api/'))
+    merged.headers=authHeaders(opts&&opts.headers);
   try{
-    return await fetch(url,Object.assign({},opts,ctrl?{signal:ctrl.signal}:{}));
+    return await fetch(url,merged);
   }catch(e){
     if(e&&e.name==='AbortError') throw new Error('通信がタイムアウトしたよ');
     throw e;
@@ -1188,7 +1201,7 @@ function flushSave(){
   lastSaveAt=Date.now(); lastSavedPos=audio.currentTime||0;
   const s=snapshot();
   try{ localStorage.setItem('disco-apple-player', JSON.stringify(s)); }catch(e){}
-  fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},
+  fetch('/api/state',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),
     body:JSON.stringify({state:s})}).catch(()=>{});
 }
 function saveState(){
@@ -1388,7 +1401,8 @@ function drawVisualizer(){
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden) drawVisualizer(); });
 
 /* ===== 曲の追加・再生 ===== */
-function mediaUrl(t){ return '/media/'+encodeURIComponent(t.area||'cache')+'/'+encodeURIComponent(t.file); }
+function mediaUrl(t){ return '/media/'+encodeURIComponent(t.area||'cache')+'/'+encodeURIComponent(t.file)
+  +(API_TOKEN?'?token='+encodeURIComponent(API_TOKEN):''); }
 function withUid(t,fresh){
   const n=normalizeTrack(t,!!fresh);
   return n||Object.assign({},t,{uid:uid()});
@@ -3297,8 +3311,12 @@ window.addEventListener('beforeunload',()=>{
   if(suppressUnloadSave) return;
   const s=snapshot();
   try{ localStorage.setItem('disco-apple-player',JSON.stringify(s)); }catch(e){}
-  navigator.sendBeacon&&navigator.sendBeacon('/api/state',
-    new Blob([JSON.stringify({state:s})],{type:'application/json'}));
+  const body=JSON.stringify({state:s});
+  const sent=navigator.sendBeacon&&navigator.sendBeacon(
+    '/api/state'+(API_TOKEN?'?token='+encodeURIComponent(API_TOKEN):''),
+    new Blob([body],{type:'application/json'}));
+  if(!sent) fetch('/api/state',{method:'POST',keepalive:true,
+    headers:authHeaders({'Content-Type':'application/json'}),body}).catch(()=>{});
 });
 
 

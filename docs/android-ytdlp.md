@@ -95,7 +95,7 @@ pub struct RunResponse { pub stdout: String, pub stderr: String, pub exit_code: 
 impl<R: Runtime> YtDlp<R> {
     pub fn run(&self, args: Vec<String>, process_id: String)
         -> Result<RunResponse, String>;   // 同期ブロッキング。spawn_blocking で呼ぶ
-    pub fn update(&self, channel: String) -> Result<RunResponse, String>; // "stable"|"nightly"
+    pub fn update(&self, channel: String) -> Result<RunResponse, String>; // stable 固定
     pub fn cancel(&self, process_id: String) -> Result<(), String>;
     pub fn version(&self) -> Result<RunResponse, String>;
 }
@@ -129,7 +129,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R>;
 - 終了コード非0で例外が投げられる場合も、reject せず
   `exitCode = -1, stderr = 例外メッセージ` の応答として返す
   （Rust 側で一律に扱えるようにするため）。
-- `update` は `updateYoutubeDL(context, UpdateChannel.STABLE/NIGHTLY)`。
+- `update` は `updateYoutubeDL(context, UpdateChannel.STABLE)`（stable 固定）。
   同梱 yt-dlp 本体だけを差し替えられるので、YouTube 側の変更に
   アプリ更新なしで追従できる。
 - `cancel` は `destroyProcessById(processId)`。

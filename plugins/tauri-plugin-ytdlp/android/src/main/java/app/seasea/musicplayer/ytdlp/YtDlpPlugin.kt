@@ -437,14 +437,19 @@ class YtDlpPlugin(private val activity: Activity) : Plugin(activity) {
         // 設定ファイルとプラグインの自動読み込みを止める。
         // player-core も --ignore-config を付けるが、付け忘れた
         // 呼び出しでも --exec 等を仕込んだ設定を読ませないため固定する。
-        request.addOption("--ignore-config")
-        request.addOption("--no-plugin-dirs")
+        if (parsed.options.none { it.name == "--ignore-config" || it.name == "--no-config" }) {
+            request.addOption("--ignore-config")
+        }
+        if (parsed.options.none { it.name == "--no-plugin-dirs" }) {
+            request.addOption("--no-plugin-dirs")
+        }
         val deferred = mutableListOf<String>()
         for (opt in parsed.options) {
+            val value = opt.value
             when {
                 opt.raw != null -> request.addOption(opt.raw)
-                opt.value == null -> request.addOption(opt.name)
-                opt.value.isNotEmpty() -> request.addOption(opt.name, opt.value)
+                value == null -> request.addOption(opt.name)
+                value.isNotEmpty() -> request.addOption(opt.name, value)
                 opt.name.startsWith("--") -> request.addOption(opt.name + "=")
                 else -> {
                     // 短いオプションの空値は addOption で落とされてしまう。

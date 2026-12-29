@@ -68,6 +68,14 @@ $OutDir = (Resolve-Path $OutDir).Path
 # --- pinned table (checked 2026-12-30) -------------------------------------
 # Suffix: the archive entry ending with this (or equal to it without the
 # leading "/") must exist exactly once; only that entry is taken out.
+# Verified against the real archives' central directories (2026-12-30):
+#   win64-gpl.zip    ffmpeg-N-130994-gbce9601cf5-win64-gpl/bin/ffmpeg.exe
+#   winarm64-gpl.zip ffmpeg-N-130994-gbce9601cf5-winarm64-gpl/bin/ffmpeg.exe
+#   mac ffmpeg.zip   ffmpeg            (bare, at the archive root)
+# So "/bin/ffmpeg.exe" / "/ffmpeg" below are correct as-is. The Windows
+# Actions failure was NOT this table: fetch-ffmpeg.sh under Git Bash had
+# MSYS rewrite the "/bin/ffmpeg.exe" argument into a Git install path
+# before python.exe saw it (fixed in the .sh by stripping the leading "/").
 $ytDlpFfmpegBase = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-12-27-19-04"
 $pinMap = @{
     "x86_64-pc-windows-msvc" = @{

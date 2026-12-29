@@ -2,8 +2,8 @@
 //!
 //! 構成:
 //! - アプリ内 axum サーバーを別スレッドで起動する（127.0.0.1 のみ）
-//! - API ルーター本体は player-core クレート（`player_core::router`）
-//! - `/` では frontend/index.html をそのまま配信する（UI 無変更）
+//! - ルーター本体は player-core クレート（`router_with_frontend`）
+//! - `/` では frontend/index.html を配信する（起動時トークン埋め込み＋Host検証付き）
 //! - WebView は `http://127.0.0.1:<port>/` を開く
 //! - yt-dlp の実行経路（player-core の `YtDlpRunner` trait 経由）:
 //!   - Windows / Mac: 同梱 sidecar のパスを `AppConfig::ytdlp_path` で渡し、
@@ -15,40 +15,14 @@
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use axum::{http::header, response::Html, routing::get, Router};
 use player_core::AppConfig;
 use tauri::{Manager, WebviewUrl};
 
-/// frontend/index.html をそのまま埋め込む（UI 無変更）。
+/// frontend/index.html を埋め込む（配信時にトークンを差し込む）。
 const INDEX_HTML: &str = include_str!("../../frontend/index.html");
 
-/// UI ページの Content-Security-Policy。
-///
-/// tauri.conf.json の `app.security.csp` と同じ内容にしておくこと。
-/// あちらは Tauri が自前で配信するページ（navigate 前の初期表示）にしか
-/// 効かず、127.0.0.1 の axum から配信する本番ページには届かないため、
-/// `/` の応答ヘッダでも同じポリシーを付ける（こちらが本命）。
-///
-/// 中身の根拠（frontend/index.html を確認済み）:
-/// - インライン script / style / style 属性 / onerror 属性があるので
-///   script-src・style-src に 'unsafe-inline' が要る
-/// - サムネイルは https の外部画像と data: のプレースホルダ画像
-/// - 音声は同一オリジンの /media、fetch も同一オリジンの /api のみ
-///   （blob: はプレイリスト書き出しのダウンロード用だけで、
-///   media / img には使われていない）
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
-    script-src 'self' 'unsafe-inline'; \
-    style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: https:; \
-    media-src 'self'; \
-    connect-src 'self'; \
-    font-src 'self' data:; \
-    worker-src 'none'; \
-    frame-src 'none'; \
-    object-src 'none'; \
-    base-uri 'none'; \
-    form-action 'self'; \
-    frame-ancestors 'none'";
+// CSP・Host検証・起動時トークン埋め込みは player-core の
+// router_with_frontend が一括でやる（dev_server と共通）。
 
 /// localStorage の origin を安定させるため固定ポートを優先し、
 /// 埋まっていたら空きポートにフォールバックする。
@@ -225,17 +199,9 @@ fn start_server(config: AppConfig) -> Result<u16, String> {
         .name("music-player-server".to_string())
         .spawn(move || {
             runtime.block_on(async move {
-                let router = Router::new()
-                    .route(
-                        "/",
-                        get(|| async {
-                            (
-                                [(header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY)],
-                                Html(INDEX_HTML),
-                            )
-                        }),
-                    )
-                    .merge(player_core::router(config));
+                // `/` にも Host検証が掛かり、HTMLへ起動時トークンが
+                // 埋め込まれる。API・メディアはそのトークン必須。
+                let router = player_core::router_with_frontend(config, INDEX_HTML);
                 if let Err(e) = axum::serve(listener, router).await {
                     eprintln!("ローカルサーバーが終了しました: {e}");
                 }

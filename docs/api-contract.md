@@ -1,13 +1,18 @@
 # API互換チェック表（Python版 → Rust版）
 
-フロント `frontend/index.html` は無変更前提。Rust側は以下を全部満たすこと。
-共通: 成功は `{"ok":true, ...}`、失敗は HTTP 400（Origin違反のみ403）で
+フロント `frontend/index.html` とRust側は以下を全部満たすこと。
+共通: 成功は `{"ok":true, ...}`、失敗は HTTP 400（送信元違反のみ403）で
 `{"ok":false,"error":"日本語メッセージ"}`。フロントの `api()` は `ok` が偽なら
-`error` を例外として投げる。POSTは Origin が `127.0.0.1`/`localhost` 以外なら403。
+`error` を例外として投げる。全メソッドで Host が
+`127.0.0.1`/`localhost`/`[::1]` 以外なら403（`/` のフロント配信も含む）、
+Origin がある場合はローカルOrigin以外403。さらに `/` 以外は起動時
+ランダムトークン必須で、サーバーがHTML配信時に meta へ埋め込み、
+フロントは `X-Music-Player-Token` ヘッダで送る（メディア取得と
+sendBeacon だけクエリ `token=` 併用）。
 
 ## エンドポイント（全16）
 
-- [ ] `GET /` — index.html を `text/html; charset=utf-8` で返す
+- [ ] `GET /` — index.html を `text/html; charset=utf-8` で返す（Host検証＋トークン埋め込み＋CSP＋no-store）
 - [ ] `POST /api/resolve` — req `{query:str, playlist:bool}`。
       resp `{ok, tracks:[Track], name:str}`（単曲時 name=""、プレイリスト時は
       プレイリスト名・最大200曲・未ダウンロードTrack可）。

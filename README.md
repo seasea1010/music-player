@@ -24,8 +24,10 @@ docs/                        API契約、yt-dlp同梱、Android、移行、性�
   Android は youtubedl-android
   （Python + yt-dlp + ffmpeg を APK に同梱するライブラリ）。
   ffmpeg は Mac の WKWebView で鳴らない Opus 等を AAC へ変換するために使う。
-- ローカルサーバーは `127.0.0.1` のみで待ち受け、POST には Origin
-  チェックがある。音声配信は Range 対応。
+- ローカルサーバーは `127.0.0.1` のみで待ち受け、全メソッドで Host
+  チェック、Origin チェックに加え、起動時ランダムトークン
+  （HTML埋め込み→APIヘッダ照合）で Origin無しの他プロセスからの
+  操作も弾く。音声配信は Range 対応。
   UI には CSP（Content-Security-Policy）を付け、Tauri の
   capability は最小限（フロントは Tauri API を使わない）。
 - データは OS 標準のアプリデータフォルダ配下

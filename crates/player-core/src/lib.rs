@@ -27,7 +27,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use routes::router;
+pub use routes::{router, router_and_token, router_with_frontend, TOKEN_HEADER};
 
 /// アプリの置き場所まわりの設定。
 ///
@@ -388,6 +388,11 @@ pub struct AppState {
     pub search_cache: TtlCache,
     pub lyrics_cache: TtlCache,
     pub sponsor_cache: TtlCache,
+    /// 起動ごとに生成するランダムトークン。
+    /// HTML配信時にフロントへ埋め込み、API／メディア要求で
+    /// ヘッダ（またはメディア・beacon用のクエリ）照合する。
+    /// Origin無しで叩けるローカルの他プロセス／curl対策。
+    pub api_token: String,
 }
 
 /// リダイレクト先が内部アドレス（ループバック／プライベート／
@@ -432,6 +437,13 @@ impl AppState {
             search_cache: TtlCache::new(100),
             lyrics_cache: TtlCache::new(100),
             sponsor_cache: TtlCache::new(200),
+            // uuid v4 ×2 = 244bit相当の乱数。外部crate追加なしで
+            // 全プラットフォーム（Android含む）で生成できる。
+            api_token: format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            ),
         })
     }
 }
@@ -440,8 +452,8 @@ impl AppState {
 pub async fn serve(config: AppConfig, addr: std::net::SocketAddr) -> std::io::Result<()> {
     if !addr.ip().is_loopback() {
         eprintln!(
-            "[警告] {addr} で待ち受けます。このAPIは認証が無いので、\
-             ローカル以外へ公開すると同じネットワークの他端末から操作できます"
+            "[警告] {addr} で待ち受けます。Host検証と起動時トークンはありますが、\
+             ローカル以外へ公開する想定ではありません"
         );
     }
     config.ensure_dirs()?;

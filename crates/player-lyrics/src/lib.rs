@@ -171,7 +171,6 @@ async fn read_response(
     fallback: Option<&'static encoding_rs::Encoding>,
 ) -> Option<HttpResponse> {
     if !resp.status().is_success() {
-        eprintln!("[http] {} {}", resp.status(), resp.url());
         return None;
     }
     if resp
@@ -225,13 +224,7 @@ async fn http_get_full(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    match req.send().await {
-        Ok(resp) => read_response(resp, fallback).await,
-        Err(e) => {
-            eprintln!("[http] send error {url}: {e} / source: {:?}", std::error::Error::source(&e));
-            None
-        }
-    }
+    read_response(req.send().await.ok()?, fallback).await
 }
 
 async fn http_get(url: &str, headers: &[(&str, &str)]) -> Option<String> {
@@ -987,7 +980,8 @@ async fn musixmatch_token(force_refresh: bool) -> Option<String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if t.is_empty() {
+    // 全ゼロトークンはIP制限等で無効化された状態。検索が無関係な結果を返すので使わない
+    if t.is_empty() || t.chars().all(|c| c == '0') {
         return None;
     }
     let mut guard = MUSIXMATCH_TOKEN.lock().await;
@@ -1652,7 +1646,6 @@ async fn fetch_kugou(ctx: Ctx) -> Option<LyricsResult> {
         enc(&query)
     );
     let cand = http_json(&cand_url, &[]).await?;
-    eprintln!("[kugou] candidates={}", jarr(&cand, "candidates").len());
     let mut candidates: Vec<Value> = jarr(&cand, "candidates").to_vec();
     candidates.retain(|c| {
         // song フィールドは "曲名 歌手名" 形式のことがある
@@ -1689,14 +1682,10 @@ async fn fetch_kugou(ctx: Ctx) -> Option<LyricsResult> {
             enc(&id),
             enc(&jstr(c, "accesskey"))
         );
-        eprintln!("[kugou] try id={id}");
         let Some(dl) = http_json(&dl_url, &[]).await else {
-            eprintln!("[kugou] dl failed");
             continue;
         };
-        eprintln!("[kugou] content len={}", jstr(&dl, "content").len());
         let Some(bytes) = base64_decode(&jstr(&dl, "content")) else {
-            eprintln!("[kugou] b64 failed");
             continue;
         };
         let lrc = String::from_utf8_lossy(&bytes);

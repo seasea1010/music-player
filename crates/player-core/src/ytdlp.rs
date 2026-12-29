@@ -286,57 +286,311 @@ pub(crate) fn is_private_host(host: &str) -> bool {
     false
 }
 
-/// yt-dlp に渡してよいクエリか検証する。
-/// URL形式なら YouTube 系ホストだけ許可し、それ以外は検索語として扱う。
-/// （yt-dlp の汎用抽出で内部URLを踏ませないため）
-pub(crate) fn validate_query(query: &str) -> Result<(), String> {
+/// クエリの分類。URLは YouTube 系だけ許可し、それ以外は検索語。
+/// 内部／任意URLが検索語として yt-dlp や Invidious（第三者）へ
+/// 流れる経路を塞ぐための要。
+enum QueryKind {
+    /// ただの検索語
+    Search,
+    /// YouTube URL（正規化済みURL入り）
+    Youtube(String),
+}
+
+/// 判定用に文字列を正規化する。
+/// ブラウザや yt-dlp が解釈し得る表記ゆれを全部潰してから判定する:
+/// - タブ／改行／ゼロ幅文字の除去（`ht<TAB>tps://` 対策。WHATWG URL
+///   仕様でもタブ・改行はURLから除去される）
+/// - 全角ASCII（ｈｔｔｐｓ：／／）の半角化
+/// - パーセント符号化を1回だけ解く（`https%3A%2F%2F` 対策）
+/// 戻り値は判定専用で、そのまま外部へ送ることはない。
+fn detection_form(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for c in query.chars() {
+        match c {
+            '\t' | '\r' | '\n' | '\u{200b}' | '\u{200c}' | '\u{200d}'
+            | '\u{feff}' => {}
+            // 全角ASCII → 半角
+            '\u{ff01}'..='\u{ff5e}' => {
+                out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c));
+            }
+            '\u{3000}' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    // パーセント符号化を1回解く（不正な % はそのまま）
+    let bytes = out.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] as char).is_ascii_hexdigit()
+            && (bytes[i + 2] as char).is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                decoded.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// YouTube 系ホストかどうか（小文字化済みホストで判定）。
+fn is_youtube_host(host: &str) -> bool {
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtu.be"
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+}
+
+/// authority（[user@]host[:port]）からホストを取り出す。
+fn authority_host(authority: &str) -> String {
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(rest) = host_port.strip_prefix('[') {
+        // [::1]:port 形式
+        return rest
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+    }
+    host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// YouTube URL を正規形に直す（スキーム・ホスト小文字化、https化、
+/// userinfo／ポート／フラグメント除去、動画・プレイリストは
+/// IDだけの素のURLへ）。判定を通ったURLにだけ使う。
+fn canonical_youtube_url(cleaned: &str, host: &str) -> String {
+    // プレイリスト単体URLは list ID だけの素のURLへ
+    let has_watch = cleaned.contains("watch?v=")
+        || (cleaned.contains("watch?") && cleaned.contains("&v="));
+    if !has_watch && (cleaned.contains("/playlist") || extract_video_id(cleaned).is_none()) {
+        if let Some(list) = query_param(cleaned, "list") {
+            if !list.is_empty()
+                && list
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return format!("https://www.youtube.com/playlist?list={list}");
+            }
+        }
+    }
+    if let Some(id) = extract_video_id(cleaned) {
+        return format!("https://www.youtube.com/watch?v={id}");
+    }
+    // チャンネル等はパス＋クエリを保ったまま素の形へ
+    let after_authority = cleaned
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(cleaned);
+    let path_and_query = after_authority
+        .find(['/', '?'])
+        .map(|i| &after_authority[i..])
+        .unwrap_or("");
+    let path_and_query = path_and_query.split('#').next().unwrap_or("");
+    format!("https://{host}{path_and_query}")
+}
+
+/// URL文字列からクエリパラメータを1つ取る（素朴な走査）。
+fn query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// スキームとして扱う既知の名前（`名前:` 形式でURLとみなすもの）。
+/// yt-dlp の抽出器プレフィックス（ytsearch 等）も含める。
+const KNOWN_SCHEMES: &[&str] = &[
+    "http", "https", "ftp", "ftps", "file", "javascript", "data", "blob",
+    "about", "chrome", "view-source", "ws", "wss", "ytsearch",
+    "ytsearchdate", "generic", "spotify", "soundcloud", "twitch", "mailto", "tel", "sms",
+];
+
+/// クエリを分類する。URL形式なら YouTube 系だけ許可し、
+/// 内部／任意URL・危険スキームは検索語扱いせず拒否する。
+fn classify_query(query: &str) -> Result<QueryKind, String> {
     let q = query.trim();
     if q.chars().count() > 500 {
         return Err("入力が長すぎます".to_string());
     }
-    if let Some(rest) = q
-        .strip_prefix("https://")
-        .or_else(|| q.strip_prefix("http://"))
-    {
+    // 先頭の制御文字・空白も落としてから判定する
+    let cleaned_full = detection_form(q);
+    let cleaned = cleaned_full
+        .trim_matches(|c: char| c.is_control() || c == ' ')
+        .to_string();
+    let lower = cleaned.to_ascii_lowercase();
+    // バックスラッシュをスラッシュに寄せた形でも見る
+    // （ブラウザは https:\\host を https://host と解釈する）
+    let slashed = lower.replace('\\', "/");
+
+    let reject = || Err("YouTubeのURLか曲名を入力してね".to_string());
+
+    // 文中に埋め込まれたURL（空白・タブで割れていても）も流さない。
+    // 空白を全部落とした形で :// を探す。
+    let squashed: String = slashed.chars().filter(|c| !c.is_whitespace()).collect();
+    let embedded_url = squashed.contains("://");
+
+    // スキーム判定: 先頭が `名前:` の形か
+    let scheme_end = slashed.find(':');
+    let scheme = scheme_end.and_then(|i| {
+        let candidate = &slashed[..i];
+        let valid = !candidate.is_empty()
+            && candidate.chars().next().unwrap().is_ascii_alphabetic()
+            && candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        valid.then(|| (candidate.to_string(), i))
+    });
+
+    if let Some((scheme, colon)) = scheme.filter(|(name, _)| !name.contains('.')) {
+        let rest = &slashed[colon + 1..];
+        if scheme == "http" || scheme == "https" {
+            // https:host / https:/host / https://host 全部URLとして見る
+            let authority = rest
+                .trim_start_matches('/')
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("");
+            let host = authority_host(authority);
+            if is_youtube_host(&host) {
+                // 正規化は元の表記（パス等の大文字を保つ）から行う。
+                // スキーム部分だけ https:// に差し替えた形を作る。
+                let orig_rest = cleaned[colon + 1..].trim_start_matches(['/', '\\']);
+                let rebuilt = format!("https://{orig_rest}");
+                return Ok(QueryKind::Youtube(canonical_youtube_url(
+                    &rebuilt, &host,
+                )));
+            }
+            return reject();
+        }
+        // host:port/path 形式（localhost:17654/api、nas:5000/share 等）
+        let port_path = {
+            let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            digits > 0 && rest[digits..].starts_with('/')
+        };
+        if rest.starts_with("//")
+            || KNOWN_SCHEMES.contains(&scheme.as_str())
+            || scheme == "localhost"
+            || port_path
+            || (scheme.len() == 1 && rest.starts_with('/'))
+        {
+            return reject();
+        }
+        // `Artist: Title` のようなコロン入り検索語は通す。
+        // ただし文中に :// があればURL埋め込みとして拒否。
+        if embedded_url {
+            return reject();
+        }
+        return Ok(QueryKind::Search);
+    }
+
+    // プロトコル相対URL（//host/...）
+    if let Some(rest) = slashed.strip_prefix("//") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = authority
-            .rsplit('@')
-            .next()
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let allowed = host == "youtube.com"
-            || host.ends_with(".youtube.com")
-            || host == "youtu.be"
-            || host == "youtube-nocookie.com"
-            || host.ends_with(".youtube-nocookie.com");
-        if !allowed {
-            return Err("YouTubeのURLか曲名を入力してね".to_string());
+        let host = authority_host(authority);
+        if is_youtube_host(&host) {
+            let orig_rest = cleaned.trim_start_matches(['/', '\\']);
+            let rebuilt = format!("https://{orig_rest}");
+            return Ok(QueryKind::Youtube(canonical_youtube_url(
+                &rebuilt, &host,
+            )));
+        }
+        return reject();
+    }
+
+    if embedded_url {
+        return reject();
+    }
+
+    // スキーム無しのホスト形式（youtube.com/watch?...、evil.example/x、
+    // 169.254.169.254/latest、localhost:17654/api 等）。
+    // 空白を含むものは検索語として扱う（ホスト名に空白は入らない）。
+    if !cleaned.contains(char::is_whitespace) {
+        // 素のIPv6アドレス（::1 等）
+        if slashed.contains("::") {
+            return reject();
+        }
+        let first_segment = slashed.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority_host(first_segment);
+        let has_path_or_port = slashed.len() > first_segment.len()
+            || first_segment.contains(':');
+        let host_like = host == "localhost"
+            || host.parse::<std::net::IpAddr>().is_ok()
+            || (host.contains('.')
+                && host
+                    .rsplit('.')
+                    .next()
+                    .map(|tld| {
+                        tld.len() >= 2
+                            && tld.chars().all(|c| c.is_ascii_alphabetic())
+                    })
+                    .unwrap_or(false));
+        if host_like && (has_path_or_port || host.starts_with("www.")) {
+            if is_youtube_host(&host) {
+                let rebuilt = format!("https://{cleaned}");
+                return Ok(QueryKind::Youtube(canonical_youtube_url(
+                    &rebuilt, &host,
+                )));
+            }
+            return reject();
+        }
+        // IP・localhost単体も内部URLの芽として拒否
+        if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+            return reject();
         }
     }
-    Ok(())
+
+    Ok(QueryKind::Search)
 }
 
-fn is_youtube_url(query: &str) -> bool {
-    let q = query.trim();
-    (q.starts_with("https://") || q.starts_with("http://"))
-        && validate_query(q).is_ok()
+/// yt-dlp に渡してよいクエリか検証する。
+/// URL形式なら YouTube 系ホストだけ許可し、それ以外は検索語として扱う。
+/// （yt-dlp の汎用抽出で内部URLを踏ませないため）
+pub(crate) fn validate_query(query: &str) -> Result<(), String> {
+    classify_query(query).map(|_| ())
+}
+
+/// YouTube URL かどうか（大文字スキーム・タブ入り等も正規化して判定）。
+pub(crate) fn is_youtube_url(query: &str) -> bool {
+    matches!(classify_query(query), Ok(QueryKind::Youtube(_)))
+}
+
+/// URLらしい入力かどうか（YouTube URL・拒否対象URLの両方）。
+/// 検索・候補で「検索語として第三者へ流してはいけない」判定に使う。
+pub(crate) fn is_url_like(query: &str) -> bool {
+    !matches!(classify_query(query), Ok(QueryKind::Search))
 }
 
 /// 短縮URLやShorts・MusicのURLを通常のwatch URLに直す。
+/// 検索語は制御文字を空白に寄せてそのまま返す。
 pub fn normalize_query(query: &str) -> String {
-    let q = query.trim();
-    if q.contains("youtube.com") || q.contains("youtu.be") {
-        if let Some(id) = extract_video_id(q) {
-            // プレイリストURL（list=付きでwatchでないもの）はそのまま
-            if !(q.contains("list=") && !q.contains("watch?v=")) {
-                return format!("https://www.youtube.com/watch?v={id}");
-            }
-        }
+    match classify_query(query) {
+        Ok(QueryKind::Youtube(url)) => url,
+        _ => query
+            .trim()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string(),
     }
-    q.to_string()
 }
 
 // ===== キャッシュ索引（Python版 index.json と同じ形式） =====
@@ -699,6 +953,9 @@ pub async fn search_tracks(
     if query.is_empty() || query.chars().count() > 200 {
         return Err("検索語が不正です".to_string());
     }
+    if is_url_like(query) {
+        return Err("URLは検索ではなく再生・追加から入力してね".to_string());
+    }
     let n = n.clamp(1, 50);
     match flat_list(config, &format!("ytsearch{n}:{query}"), &[]).await {
         Ok((entries, _)) => {
@@ -723,7 +980,9 @@ pub async fn resolve_playlist(
     if !is_youtube_url(query) {
         return Err("プレイリストのURLを入力してね".to_string());
     }
-    let (entries, title) = flat_list(config, query, &["--playlist-end", "200"]).await?;
+    let target = normalize_query(query);
+    let (entries, title) =
+        flat_list(config, &target, &["--playlist-end", "200"]).await?;
     let mut tracks = Vec::new();
     for e in &entries {
         let Some(stub) = entry_to_track(e) else {
@@ -1019,11 +1278,12 @@ pub async fn resolve_one(
 ) -> Result<Track, String> {
     validate_query(query)?;
     let mut query = normalize_query(query);
+    let youtube = is_youtube_url(&query);
     if let Some(id) = extract_video_id(&query) {
         if let Some(cached) = cached_track(config, &id) {
             return Ok(cached);
         }
-    } else if !query.starts_with("http") {
+    } else if !youtube {
         // 検索はまず軽い取得でIDだけ取り、キャッシュがあれば即追加
         if let Ok((entries, _)) = flat_list(config, &format!("ytsearch1:{query}"), &[]).await {
             if let Some(first) = entries.first().and_then(entry_to_track) {
@@ -1034,17 +1294,20 @@ pub async fn resolve_one(
             }
         }
     }
-    match download_with_ytdlp(config, &query).await {
+    // 検索語のままダウンロードに回すときも ytsearch: 経由に限定し、
+    // 検索語が yt-dlp の抽出器指定として解釈されないようにする
+    let download_target = if is_youtube_url(&query) {
+        query.clone()
+    } else {
+        format!("ytsearch1:{query}")
+    };
+    match download_with_ytdlp(config, &download_target).await {
         Ok(track) => Ok(track),
         Err(e) => {
             // Invidious予備経路はYouTube URLか検索語のときだけ。
-            // 任意URLを検索語として第三者へ流さない。
-            if is_youtube_url(&query) || !query.starts_with("http") {
-                eprintln!("[extract] yt-dlp失敗、Invidious経由を試します: {e}");
-                invidious_download(config, http, &query).await
-            } else {
-                Err(e)
-            }
+            // 任意URLを検索語として第三者へ流さない（validate済み）。
+            eprintln!("[extract] yt-dlp失敗、Invidious経由を試します: {e}");
+            invidious_download(config, http, &query).await
         }
     }
 }
@@ -1644,6 +1907,90 @@ printf '{"id":"dQw4w9WgXcQ","title":"Test Song","duration":213,"uploader":"Teste
         assert!(valid_instance_uri("https://inv.example.com"));
         assert!(!valid_instance_uri("http://inv.example.com"));
         assert!(!valid_instance_uri("https://127.0.0.1"));
+    }
+
+    #[test]
+    fn url_classification_normalizes_obfuscation() {
+        // 内部／任意URLは表記を変えても検索語扱いせず拒否
+        for bad in [
+            "HTTPS://169.254.169.254/latest/meta-data",
+            "HtTp://127.0.0.1:17654/api/state",
+            "ht\ttps://169.254.169.254/latest",
+            "ht\ntps://evil.example.com/x",
+            "https:\\\\evil.example.com\\x",
+            "https:/evil.example.com/x",
+            "https:evil.example.com/x",
+            "//evil.example.com/x",
+            "evil.example.com/path",
+            "www.evil.example.com",
+            "169.254.169.254/latest/meta-data",
+            "169.254.169.254",
+            "localhost:17654/api/state",
+            "localhost",
+            "nas:5000/share",
+            "[::1]:17654/api/state",
+            "::1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "ytsearch:evil",
+            "https%3A%2F%2F169.254.169.254%2Flatest",
+            "ｈｔｔｐｓ：／／evil.example.com／x",
+            "see https://evil.example.com/x please",
+            "https://youtube.com@evil.example.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com%40evil.example.com/watch?v=dQw4w9WgXcQ",
+            "C:\\Users\\secret.txt",
+        ] {
+            assert!(validate_query(bad).is_err(), "通ってしまった: {bad:?}");
+            assert!(is_url_like(bad), "URL扱いされていない: {bad:?}");
+            assert!(!is_youtube_url(bad), "YouTube扱い: {bad:?}");
+        }
+
+        // YouTube URLは大文字・タブ入りでも正規化して通す
+        for (input, expected) in [
+            (
+                "HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ&t=10",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            ),
+            (
+                "ht\ttps://youtu.be/dQw4w9WgXcQ?si=xyz",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            ),
+            (
+                "youtube.com/watch?v=dQw4w9WgXcQ",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            ),
+            (
+                "//music.youtube.com/watch?v=dQw4w9WgXcQ",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            ),
+            (
+                "https://www.youtube.com/playlist?list=PLabc123_-XYZ",
+                "https://www.youtube.com/playlist?list=PLabc123_-XYZ",
+            ),
+            (
+                "https://youtu.be/dQw4w9WgXcQ?list=PLabc123_-XYZ",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            ),
+        ] {
+            assert!(validate_query(input).is_ok(), "弾かれた: {input:?}");
+            assert!(is_youtube_url(input), "YouTube扱いでない: {input:?}");
+            assert_eq!(normalize_query(input), expected, "input: {input:?}");
+        }
+
+        // ただの検索語は通す（コロン・スラッシュ入り含む）
+        for good in [
+            "夜に駆ける",
+            "YOASOBI 夜に駆ける",
+            "Artist: Title",
+            "Re:ゼロから始める",
+            "AC/DC Back In Black",
+            "12:30 の曲",
+            "hello.world",
+        ] {
+            assert!(validate_query(good).is_ok(), "弾かれた: {good:?}");
+            assert!(!is_url_like(good), "URL扱い: {good:?}");
+        }
     }
 
     #[tokio::test]

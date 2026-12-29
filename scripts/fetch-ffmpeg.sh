@@ -203,11 +203,16 @@ extract_one() {
     # 呼び出し側の変数を上書きするので、必ず ex_ 接頭辞を付ける。
     ex_archive="$1"; ex_suffix="$2"; ex_dest="$3"
     if [ -n "$PYTHON" ]; then
-        "$PYTHON" - "$ex_archive" "$ex_suffix" "$ex_dest" <<'PY'
+        # suffix は先頭の / を外して渡す。Git Bash (MSYS) はネイティブ exe へ
+        # の引数 "/bin/ffmpeg.exe" を "C:/Program Files/Git/usr/bin/ffmpeg.exe"
+        # にパス変換してしまうため（Windows Actions で実際にこれで落ちた）。
+        # archive / dest のパス変換は逆に必要なのではそのままにする。
+        ex_bare_arg=${ex_suffix#/}
+        "$PYTHON" - "$ex_archive" "$ex_bare_arg" "$ex_dest" <<'PY'
 import shutil, sys, tarfile, zipfile
 
-archive, suffix, dest = sys.argv[1], sys.argv[2], sys.argv[3]
-bare = suffix.lstrip("/")
+archive, bare, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+suffix = "/" + bare
 
 def matches(name):
     # Windows 由来の zip でも区切りは / のはずだが、念のため正規化する

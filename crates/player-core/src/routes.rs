@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Json, Response};
+use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
@@ -16,9 +16,56 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const MAX_UPLOAD_BYTES: usize = 1024 * 1024 * 1024; // 1GB
 
+/// フロントが起動時トークンを送るヘッダ名。
+pub const TOKEN_HEADER: &str = "x-music-player-token";
+
+/// index.html 内でサーバーがトークンへ置換するプレースホルダ。
+const TOKEN_PLACEHOLDER: &str = "__MUSIC_PLAYER_TOKEN__";
+
+/// UIページの Content-Security-Policy（Tauriシェル／dev_server共通）。
+/// インライン script / style / style属性 / onerror属性があるので
+/// script-src・style-src に 'unsafe-inline' が要る。サムネイルは
+/// https の外部画像と data:、音声と fetch は同一オリジンのみ。
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+    script-src 'self' 'unsafe-inline'; \
+    style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: https:; \
+    media-src 'self'; \
+    connect-src 'self'; \
+    font-src 'self' data:; \
+    worker-src 'none'; \
+    frame-src 'none'; \
+    object-src 'none'; \
+    base-uri 'none'; \
+    form-action 'self'; \
+    frame-ancestors 'none'";
+
+/// APIだけのルーター。`/` のフロント配信は含まないので、
+/// 通常は [`router_with_frontend`] を使うこと。
+/// API・メディアは起動時トークン必須（HTML経由でしか渡らない）ため、
+/// この形単体ではフロントから叩けない点に注意。
 pub fn router(config: AppConfig) -> Router {
-    // Tauriシェル経由（router() を merge する形）でも
-    // data / library / .cache が揃うよう、ここで作る
+    router_and_token(config).0
+}
+
+/// APIルーターと、その起動時トークンを返す（組み込み・テスト用）。
+pub fn router_and_token(config: AppConfig) -> (Router, String) {
+    let state = prepare_state(config);
+    let token = state.api_token.clone();
+    (build_router(state, None), token)
+}
+
+/// フロント配信（`/`）込みのルーター。Tauriシェルも dev_server も
+/// これを使う。`/` にも Host検証ミドルウェアが掛かり、HTMLには
+/// 起動時トークンが埋め込まれる（フロントはAPI呼び出しで
+/// [`TOKEN_HEADER`] ヘッダに載せて送る）。
+pub fn router_with_frontend(config: AppConfig, index_html: &'static str) -> Router {
+    let state = prepare_state(config);
+    build_router(state, Some(index_html))
+}
+
+fn prepare_state(config: AppConfig) -> Arc<AppState> {
+    // Tauriシェル経由でも data / library / .cache が揃うよう、ここで作る
     if let Err(e) = config.ensure_dirs() {
         eprintln!("[起動] フォルダを作れませんでした: {e}");
     }
@@ -39,8 +86,11 @@ pub fn router(config: AppConfig) -> Router {
             }
         });
     }
-    let state = AppState::new(config);
-    Router::new()
+    AppState::new(config)
+}
+
+fn build_router(state: Arc<AppState>, index_html: Option<&'static str>) -> Router {
+    let mut app = Router::new()
         .route("/api/resolve", post(api_resolve))
         .route("/api/prepare", post(api_prepare))
         .route("/api/search", get(api_search))
@@ -57,9 +107,61 @@ pub fn router(config: AppConfig) -> Router {
         .route("/api/cache/clear", post(api_cache_clear))
         .route("/api/version", get(api_version))
         .route("/api/update-ytdlp", post(api_update_ytdlp))
-        .route("/api/open-folder", post(api_open_folder))
-        .layer(middleware::from_fn(local_only))
+        .route("/api/open-folder", post(api_open_folder));
+    if let Some(html) = index_html {
+        // トークンは起動ごとに固定なので、埋め込み済みHTMLを一度だけ作る
+        let page = inject_token(html, &state.api_token);
+        app = app.route(
+            "/",
+            get(move || {
+                let page = page.clone();
+                async move {
+                    (
+                        [
+                            (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
+                            // トークン入りHTMLをキャッシュさせない
+                            // （再起動後の古いトークン・漏洩防止）
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        Html(page),
+                    )
+                }
+            }),
+        );
+    }
+    app.layer(middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state)
+}
+
+/// HTMLへ起動時トークンを埋め込む。プレースホルダがあれば置換し、
+/// 無ければ </head> の直前に meta を差し込む（旧HTMLでも壊れない）。
+fn inject_token(html: &str, token: &str) -> String {
+    if html.contains(TOKEN_PLACEHOLDER) {
+        return html.replace(TOKEN_PLACEHOLDER, token);
+    }
+    let meta = format!(r#"<meta name="music-player-token" content="{token}">"#);
+    if let Some(pos) = html.to_ascii_lowercase().find("</head>") {
+        let mut out = String::with_capacity(html.len() + meta.len());
+        out.push_str(&html[..pos]);
+        out.push_str(&meta);
+        out.push_str(&html[pos..]);
+        out
+    } else {
+        format!("{meta}{html}")
+    }
+}
+
+/// トークンの定数時間比較（長さが違う場合は即不一致）。
+fn token_matches(given: &str, expected: &str) -> bool {
+    let (a, b) = (given.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 // ===== 共通ヘルパー =====
@@ -118,7 +220,15 @@ async fn json_body(req: Request) -> Result<Value, Response> {
 /// 全メソッドで Host を検証し（DNSリバインディング対策）、
 /// Origin がある場合はローカルOriginだけ許可する（CSRF対策）。
 /// GETでも yt-dlp 起動や状態読み取りがあるので例外を作らない。
-async fn local_only(req: Request, next: Next) -> Response {
+/// さらに `/`（トークン配布元）以外は起動時トークン必須にして、
+/// Origin無しで叩けるローカルの他プロセス／curlを弾く。
+/// トークンは原則ヘッダで受ける。`<audio>` のメディア取得と
+/// sendBeacon はヘッダを付けられないため、クエリ `token=` も受ける。
+async fn local_only(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let host_ok = req
         .headers()
         .get(header::HOST)
@@ -137,6 +247,26 @@ async fn local_only(req: Request, next: Next) -> Response {
     // ブラウザが付ける Sec-Fetch-Site が cross-site なら外部サイト発
     if let Some(site) = req.headers().get("sec-fetch-site") {
         if site.to_str().unwrap_or("") == "cross-site" {
+            return err("許可されていない送信元です", StatusCode::FORBIDDEN);
+        }
+    }
+    // `/` 以外は起動時トークン必須（API全般＋メディア）
+    if req.uri().path() != "/" {
+        let header_token = req
+            .headers()
+            .get(TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let query_token = req
+            .uri()
+            .query()
+            .and_then(|q| {
+                q.split('&').find_map(|pair| pair.strip_prefix("token="))
+            })
+            .unwrap_or("");
+        if !token_matches(header_token, &state.api_token)
+            && !token_matches(query_token, &state.api_token)
+        {
             return err("許可されていない送信元です", StatusCode::FORBIDDEN);
         }
     }
@@ -215,7 +345,9 @@ async fn api_resolve(State(state): State<Arc<AppState>>, req: Request) -> Respon
         return bad_request(e);
     }
     let is_playlist = data.get("playlist").and_then(Value::as_bool) == Some(true)
-        || (query.contains("list=") && !query.contains("watch?v="));
+        || (ytdlp::is_youtube_url(&query)
+            && query.contains("list=")
+            && !query.contains("watch?v="));
     // 同一クエリの同時解決は合流させ、yt-dlp起動は全体上限の中で行う
     let _key_guard = state
         .key_locks
@@ -307,6 +439,11 @@ async fn api_search(
     if q.chars().count() > 200 {
         return bad_request("検索語が長すぎます");
     }
+    // URL（内部・任意・YouTube問わず）を検索語として
+    // yt-dlp／Invidious（第三者）へ流さない
+    if ytdlp::is_url_like(q) {
+        return bad_request("URLは検索ではなく再生・追加から入力してね");
+    }
     let key = format!("search:{}", q.to_lowercase());
     if let Some(hit) = state
         .search_cache
@@ -342,7 +479,7 @@ async fn api_suggest(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let q = params.get("q").map(|s| s.trim()).unwrap_or("");
-    if q.is_empty() || q.starts_with("http") || q.chars().count() > 100 {
+    if q.is_empty() || ytdlp::is_url_like(q) || q.chars().count() > 100 {
         return ok(json!({ "items": [] }));
     }
     let key = format!("suggest:{}", q.to_lowercase());
@@ -1241,13 +1378,14 @@ mod tests {
     #[tokio::test]
     async fn state_roundtrip_and_cache_and_media_range() {
         let (config, dir) = test_config();
-        let app = router(config.clone());
+        let (app, token) = router_and_token(config.clone());
 
         // 状態が無いときは state: null
         let resp = app
             .clone()
             .oneshot(Request::get("/api/state")
-                    .header(header::HOST, "127.0.0.1:17654").body(Body::empty()).unwrap())
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str()).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1259,6 +1397,7 @@ mod tests {
             .oneshot(
                 Request::post("/api/state")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"state":{"version":1,"queue":[]}}"#))
                     .unwrap(),
@@ -1269,7 +1408,8 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(Request::get("/api/state")
-                    .header(header::HOST, "127.0.0.1:17654").body(Body::empty()).unwrap())
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str()).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(body_json(resp).await["state"]["version"], json!(1));
@@ -1280,6 +1420,7 @@ mod tests {
             .oneshot(
                 Request::post("/api/state")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .header(header::ORIGIN, "https://evil.example.com")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"state":{}}"#))
@@ -1296,6 +1437,7 @@ mod tests {
             .oneshot(
                 Request::get("/media/cache/song.m4a")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .header(header::RANGE, "bytes=2-5")
                     .body(Body::empty())
                     .unwrap(),
@@ -1316,6 +1458,7 @@ mod tests {
             .oneshot(
                 Request::get("/media/cache/..%2Fstate.json")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1327,7 +1470,8 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(Request::get("/api/cache")
-                    .header(header::HOST, "127.0.0.1:17654").body(Body::empty()).unwrap())
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str()).body(Body::empty()).unwrap())
             .await
             .unwrap();
         let v = body_json(resp).await;
@@ -1337,6 +1481,7 @@ mod tests {
             .oneshot(
                 Request::post("/api/cache/clear")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1350,11 +1495,12 @@ mod tests {
     #[tokio::test]
     async fn resolve_empty_query_is_error() {
         let (config, dir) = test_config();
-        let app = router(config);
+        let (app, token) = router_and_token(config);
         let resp = app
             .oneshot(
                 Request::post("/api/resolve")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"query":""}"#))
                     .unwrap(),
@@ -1390,7 +1536,7 @@ mod tests {
     #[tokio::test]
     async fn host_header_is_enforced_on_get_too() {
         let (config, dir) = test_config();
-        let app = router(config);
+        let (app, token) = router_and_token(config);
         // 悪意あるHost（DNSリバインディング想定）はGETでも403
         let resp = app
             .clone()
@@ -1416,6 +1562,7 @@ mod tests {
             .oneshot(
                 Request::get("/api/search?q=test")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .header(header::ORIGIN, "https://evil.example.com")
                     .body(Body::empty())
                     .unwrap(),
@@ -1428,6 +1575,7 @@ mod tests {
             .oneshot(
                 Request::post("/api/state")
                     .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from("{broken"))
                     .unwrap(),
@@ -1441,15 +1589,17 @@ mod tests {
     #[tokio::test]
     async fn concurrent_state_saves_do_not_corrupt() {
         let (config, dir) = test_config();
-        let app = router(config.clone());
+        let (app, token) = router_and_token(config.clone());
         let mut handles = Vec::new();
         for i in 0..20 {
             let app = app.clone();
+            let token = token.clone();
             handles.push(tokio::spawn(async move {
                 let resp = app
                     .oneshot(
                         Request::post("/api/state")
                             .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
                             .header(header::CONTENT_TYPE, "application/json")
                             .body(Body::from(format!(
                                 r#"{{"state":{{"version":{i}}}}}"#
@@ -1467,6 +1617,139 @@ mod tests {
         let text = std::fs::read_to_string(config.state_path()).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         assert!(value["version"].as_u64().unwrap() < 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn frontend_host_check_and_token_guard() {
+        let (config, dir) = test_config();
+        std::fs::write(config.cache_dir().join("song.m4a"), b"0123456789").unwrap();
+        let app = router_with_frontend(
+            config,
+            "<html><head><meta name=\"music-player-token\" \
+             content=\"__MUSIC_PLAYER_TOKEN__\"></head><body>ui</body></html>",
+        );
+
+        // 悪意あるHostでは `/` も403（トークンを配らない）
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .header(header::HOST, "evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 正規Hostでは200で、トークンが埋め込まれている
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!html.contains("__MUSIC_PLAYER_TOKEN__"));
+        let token = html
+            .split("content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(token.len(), 64, "html: {html}");
+
+        // Origin無し・トークン無しPOSTは403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"state":{}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 間違ったトークンも403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, "wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 正しいトークンのヘッダでPOST 200
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"state":{"version":1}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // beacon用のクエリトークンでもPOSTできる
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/state?token={token}"))
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"state":{"version":2}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // メディアはトークン無し403、クエリトークンで200
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/media/cache/song.m4a")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = app
+            .oneshot(
+                Request::get(format!("/media/cache/song.m4a?token={token}"))
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -142,11 +142,11 @@ jobs:
             "$ffmpeg" -version
           fi
       - name: Tauri CLI を入れる
-        run: npm install -g @tauri-apps/cli@^2
+        run: cargo install tauri-cli --version "=2.13.1" --locked
       - name: ビルド
         working-directory: src-tauri
         # "--" 以降は cargo へ転送される（--locked でロック固定）
-        run: tauri build --target ${{ matrix.target }} -- --locked
+        run: cargo tauri build --target ${{ matrix.target }} -- --locked
       - name: Mac の .app を zip 化
         if: startsWith(matrix.os, 'macos')
         shell: bash
@@ -228,10 +228,10 @@ jobs:
           workspaces: src-tauri
           key: android
       - name: Tauri CLI を入れる
-        run: npm install -g @tauri-apps/cli@^2
+        run: cargo install tauri-cli --version "=2.13.1" --locked
       - name: Android プロジェクトを生成
         working-directory: src-tauri
-        run: tauri android init
+        run: cargo tauri android init
       - name: 生成プロジェクトへ手当て（Manifest / Gradle / アイコン）
         shell: bash
         run: |
