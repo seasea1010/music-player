@@ -216,7 +216,7 @@ jobs:
           set +o pipefail
           yes | sdkmanager --licenses > /dev/null
           set -o pipefail
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;26.3.11579264"
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;26.3.11579264"
           sdk_root="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           echo "NDK_HOME=$sdk_root/ndk/26.3.11579264" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -318,37 +318,37 @@ jobs:
               fail("networkSecurityConfig が想定値になっていません")
 
           # --- app/build.gradle.kts ------------------------------------------
-          # compileSdk / build-tools は sdkmanager で入れた 35 / 35.0.0 に合わせる。
-          # 生成プロジェクト側が 36 等でもここで 35 に寄せる。
+          # compileSdk / build-tools は sdkmanager で入れた 36 / 36.0.0 に合わせる。
+          # tauri-android が compileSdk 36 以上を要求するため 36 に寄せる。
           gradle = base / "app/build.gradle.kts"
           gtext = gradle.read_text(encoding="utf-8")
 
           if re.search(r"compileSdk\s*=\s*\d+", gtext):
-              gtext = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 35", gtext, count=1)
+              gtext = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 36", gtext, count=1)
           elif re.search(r"android\s*\{", gtext):
-              gtext = re.sub(r"android\s*\{", "android {\n    compileSdk = 35", gtext, count=1)
+              gtext = re.sub(r"android\s*\{", "android {\n    compileSdk = 36", gtext, count=1)
           else:
               fail("build.gradle.kts に compileSdk も android ブロックもありません")
 
           if re.search(r'buildToolsVersion\s*=\s*"[^"]*"', gtext):
               gtext = re.sub(
                   r'buildToolsVersion\s*=\s*"[^"]*"',
-                  'buildToolsVersion = "35.0.0"',
+                  'buildToolsVersion = "36.0.0"',
                   gtext,
                   count=1,
               )
           else:
               gtext = re.sub(
-                  r"(compileSdk = 35\n)",
-                  r'\1    buildToolsVersion = "35.0.0"\n',
+                  r"(compileSdk = 36\n)",
+                  r'\1    buildToolsVersion = "36.0.0"\n',
                   gtext,
                   count=1,
               )
 
           target_sdk = re.search(r"targetSdk\s*=\s*(\d+)", gtext)
-          if target_sdk and int(target_sdk.group(1)) > 35:
-              # compileSdk より大きい targetSdk はビルド不整合の元なので 35 に寄せる
-              gtext = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 35", gtext, count=1)
+          if target_sdk and int(target_sdk.group(1)) > 36:
+              # compileSdk より大きい targetSdk はビルド不整合の元なので 36 に寄せる
+              gtext = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 36", gtext, count=1)
 
           # arm64-v8a のみに絞って APK を小さくする
           if "abiFilters" not in gtext:
@@ -362,10 +362,10 @@ jobs:
               )
           gradle.write_text(gtext, encoding="utf-8")
 
-          if not re.search(r"compileSdk\s*=\s*35\b", gtext):
-              fail("compileSdk が 35 になっていません")
-          if 'buildToolsVersion = "35.0.0"' not in gtext:
-              fail("buildToolsVersion が 35.0.0 になっていません")
+          if not re.search(r"compileSdk\s*=\s*36\b", gtext):
+              fail("compileSdk が 36 になっていません")
+          if 'buildToolsVersion = "36.0.0"' not in gtext:
+              fail("buildToolsVersion が 36.0.0 になっていません")
 
           # --- アイコン --------------------------------------------------------
           icons = pathlib.Path("src-tauri/icons")
@@ -403,7 +403,7 @@ jobs:
 
           print(
               "patched: manifest / network_security_config / gradle "
-              f"(compileSdk=35) / icons (legacy {replaced} files)"
+              f"(compileSdk=36) / icons (legacy {replaced} files)"
           )
           PY
       # android build の "--" 以降は runner（Gradle 側）への転送で、
