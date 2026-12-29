@@ -1,0 +1,3 @@
+[default]
+description = "yt-dlp 実行コマンドを許可する"
+permissions = ["allow-run", "allow-update", "allow-cancel", "allow-version"]

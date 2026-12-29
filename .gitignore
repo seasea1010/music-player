@@ -1,0 +1,6 @@
+/src-tauri/target/
+/src-tauri/gen/
+/src-tauri/binaries/yt-dlp-*
+!/src-tauri/binaries/.gitkeep
+/plugins/tauri-plugin-ytdlp/target/
+Cargo.lock

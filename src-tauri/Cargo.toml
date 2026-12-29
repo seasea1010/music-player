@@ -1,0 +1,37 @@
+[package]
+name = "music-player"
+version = "0.1.0"
+description = "Music Player"
+authors = ["seasea"]
+edition = "2021"
+
+[lib]
+name = "music_player_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+# player-core は crates/player-core 側の担当。想定インターフェースは
+# docs/android-ytdlp.md の「player-core 側に必要な口」を参照。
+player-core = { path = "../crates/player-core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-ytdlp = { path = "../plugins/tauri-plugin-ytdlp" }
+
+# 配布ビルド用。panic は unwind のままにする:
+# Android では Rust が cdylib として Kotlin/JNI から呼ばれるため、
+# panic=abort だと回復可能なエラーでもプロセスごと落ち、Tauri 側の
+# エラー処理にも乗らない。サイズより安定を優先する判断。
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
