@@ -41,14 +41,36 @@ usage() {
     sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
 }
 
+# 値必須の引数で値が無い／次のオプションを値と誤認する事故を防ぐ
+# （set -u の "$2: unbound variable" で落ちるのではなく usage を出す）。
+need_value() {
+    # need_value <option-name> <残り引数の個数> [次の値]
+    if [ "$2" -lt 2 ]; then
+        echo "引数 $1 には値が必要です" >&2; usage >&2; exit 2
+    fi
+    case "$3" in
+        ""|--*)
+            echo "引数 $1 には値が必要です" >&2; usage >&2; exit 2 ;;
+    esac
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
-        --version) VERSION="$2"; shift 2 ;;
-        --version=*) VERSION="${1#--version=}"; shift ;;
-        --target) TARGETS="$TARGETS $2"; shift 2 ;;
-        --target=*) TARGETS="$TARGETS ${1#--target=}"; shift ;;
-        --out) OUT_DIR="$2"; shift 2 ;;
-        --out=*) OUT_DIR="${1#--out=}"; shift ;;
+        --version) need_value "$1" "$#" "${2:-}"; VERSION="$2"; shift 2 ;;
+        --version=*)
+            VERSION="${1#--version=}"
+            [ -n "$VERSION" ] || { echo "引数 --version には値が必要です" >&2; usage >&2; exit 2; }
+            shift ;;
+        --target) need_value "$1" "$#" "${2:-}"; TARGETS="$TARGETS $2"; shift 2 ;;
+        --target=*)
+            v="${1#--target=}"
+            [ -n "$v" ] || { echo "引数 --target には値が必要です" >&2; usage >&2; exit 2; }
+            TARGETS="$TARGETS $v"; shift ;;
+        --out) need_value "$1" "$#" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
+        --out=*)
+            OUT_DIR="${1#--out=}"
+            [ -n "$OUT_DIR" ] || { echo "引数 --out には値が必要です" >&2; usage >&2; exit 2; }
+            shift ;;
         --all-desktop) ALL_DESKTOP=1; shift ;;
         --force) FORCE=1; shift ;;
         --verify-gpg) VERIFY_GPG=1; shift ;;

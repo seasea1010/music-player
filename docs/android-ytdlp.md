@@ -104,8 +104,9 @@ pub trait YtDlpExt<R: Runtime> { fn ytdlp(&self) -> &YtDlp<R>; }
 pub fn init<R: Runtime>() -> TauriPlugin<R>;
 ```
 
-- JS からも `invoke('plugin:ytdlp|run', { args, processId })` で呼べるが、
-  通常は axum 側（Rust）から呼ぶので JS 経由は不要。
+- JS からは呼べない（任意 argv 実行の露出を避けるため、
+  Tauri コマンドと権限は全廃した）。入口は axum 側（Rust）の
+  ハンドル経由のみ。
 - 進捗は Kotlin 側から `"progress"` イベント
   （`{ processId, progress, eta, line }`）で流れる。
   UI に進捗を出す場合は JS の `addPluginListener('ytdlp', 'progress', …)` か、
@@ -119,8 +120,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R>;
   `FFmpeg.getInstance().init(context)` を IO スレッドで実行。
   初回は同梱 Python の展開があるので、コマンド側は latch で完了を待つ。
 - `run` は argv を `YoutubeDLRequest` に変換する。
-  最後の引数が http(s) URL なら URL、それ以外はオプション。
-  `-f bestaudio` のようなペアは `addOption(名前, 値)` にまとめる。
+  位置引数（URL や `ytsearch12:...` 等）は最後のものを
+  コンストラクタへ渡し、`--` 以降は全部位置引数として保持する。
+  `-f bestaudio` のようなペアは値を取る既知オプションの集合で判定する。
+  `--exec` / `--config-location` / `--batch-file` 等の危険なオプションは
+  拒否し、`-o` / `--cookies` の値はアプリ専用領域配下の場合だけ許可する。
 - `execute(request, processId, callback)` の callback で進捗イベントを送る。
 - 終了コード非0で例外が投げられる場合も、reject せず
   `exitCode = -1, stderr = 例外メッセージ` の応答として返す
@@ -149,9 +153,11 @@ Actions ワークフローではスクリプトで自動適用している。
    youtubedl-android のネイティブライブラリ（Python / ffmpeg）を
    実行可能な形で展開するために必須。
 2. **平文 HTTP の許可**: UI は `http://127.0.0.1:<port>/` を開くため、
-   `<application>` に `android:usesCleartextTraffic="true"` を付けるか、
-   127.0.0.1 だけを許可する networkSecurityConfig を用意する。
-   （後者の方が行儀がいい。まずは前者で動かし、配布前に絞る）
+   127.0.0.1 / localhost のみ平文を許可する networkSecurityConfig を
+   `res/xml/network_security_config.xml` に用意し、`<application>` に
+   `android:networkSecurityConfig="@xml/network_security_config"` を付ける。
+   `android:usesCleartextTraffic` は生成テンプレートに既存の属性と
+   重複して AAPT エラーになるため追加しない（全許可にもしない）。
 3. **ABI フィルタ**: `app/build.gradle.kts` に
    `ndk { abiFilters += listOf("arm64-v8a") }`（配布用）。
    Python + ffmpeg 同梱で APK が大きくなるため、ABI ごとに分けるか
@@ -178,7 +184,8 @@ Actions ワークフローではスクリプトで自動適用している。
   ネイティブ実装が別途必要（今回の雛形には含めていない）。
 - **初回起動の遅さ**: Python 展開 + yt-dlp 起動で数秒かかる。
   検索・取得のたびにプロセス起動コストも乗る（デスクトップ sidecar も同様）。
-- **更新チャンネル**: `update` は同梱 yt-dlp 本体のみ更新。
+- **更新チャンネル**: `update` は同梱 yt-dlp 本体のみ更新し、
+  チャンネルは stable 固定（nightly 指定が来ても stable に丸める）。
   Python や ffmpeg はライブラリ更新（アプリ更新）が必要。
 
 ## 実機確認チェックリスト（Android）

@@ -1,3 +1,3 @@
 [default]
-description = "yt-dlp 実行コマンドを許可する"
-permissions = ["allow-run", "allow-update", "allow-cancel", "allow-version"]
+description = "JS からは呼べない。yt-dlp の実行は Rust 内部の YtDlp ハンドル専用で、WebView へ公開するコマンドは無い"
+permissions = []

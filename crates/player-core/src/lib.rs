@@ -114,39 +114,71 @@ impl AppConfig {
         self.data_dir().join("state.json")
     }
 
-    /// 必要なフォルダを作る。キャッシュが500ファイルを超えたら古い順に消す
-    /// （Python版 `_cache_dir()` と同じ挙動）。
+    /// 必要なフォルダを作る。キャッシュは件数・容量の両上限で
+    /// 古い順に消す（Python版 `_cache_dir()` の500件制限＋容量上限）。
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.data_dir())?;
         std::fs::create_dir_all(self.library_dir())?;
         std::fs::create_dir_all(self.cache_dir())?;
-        prune_cache(&self.cache_dir(), 500);
+        prune_cache(&self.cache_dir());
         Ok(())
     }
 }
 
-fn prune_cache(dir: &std::path::Path, keep: usize) {
+/// キャッシュの上限（件数と合計バイト数）。
+pub(crate) const CACHE_MAX_FILES: usize = 500;
+pub(crate) const CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2GB
+
+/// キャッシュを件数・容量上限まで古い順に削る。
+/// 残骸（.part / .tmp）で古いものも掃除する。索引の掃除は ytdlp 側。
+pub(crate) fn prune_cache(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter(|e| e.file_name() != "index.json")
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            Some((meta.modified().ok()?, e.path()))
-        })
-        .collect();
-    if files.len() <= keep {
-        return;
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "index.json" {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        // 1日以上放置されたダウンロード／変換の残骸は消す
+        let stale_part = (name.ends_with(".part") || name.contains(".tmp."))
+            && now
+                .duration_since(modified)
+                .map(|d| d > std::time::Duration::from_secs(24 * 3600))
+                .unwrap_or(false);
+        if stale_part {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
+        files.push((modified, meta.len(), e.path()));
     }
-    files.sort_by_key(|(t, _)| *t);
-    for (_, path) in &files[..files.len() - keep] {
-        let _ = std::fs::remove_file(path);
+    files.sort_by_key(|(t, _, _)| *t);
+    let mut total: u64 = files.iter().map(|(_, s, _)| *s).sum();
+    let mut count = files.len();
+    for (_, size, path) in &files {
+        if count <= CACHE_MAX_FILES && total <= CACHE_MAX_BYTES {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(*size);
+            count -= 1;
+        }
     }
+}
+
+/// Mutex の poison（保持スレッドの panic）から回復してロックを取る。
+/// 中身はキャッシュ／索引など、壊れても再構築できるものだけに使う。
+pub(crate) fn lock<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// フロントエンドとやり取りする曲データ。Python版のTrack dictと同じフィールド。
@@ -238,7 +270,7 @@ impl TtlCache {
     }
     /// TTL判定付き取得。期限切れは消してNone。
     pub fn get_ttl(&self, key: &str, ttl: std::time::Duration) -> Option<Value> {
-        let mut map = self.map.lock().unwrap();
+        let mut map = lock(&self.map);
         let (at, value) = map.get(key)?;
         if at.elapsed() > ttl {
             map.remove(key);
@@ -247,7 +279,7 @@ impl TtlCache {
         Some(value.clone())
     }
     pub fn put(&self, key: String, value: Value) {
-        let mut map = self.map.lock().unwrap();
+        let mut map = lock(&self.map);
         if map.len() >= self.max && !map.contains_key(&key) {
             // 一番古いものを1つ落とす
             if let Some(oldest) = map
@@ -262,22 +294,120 @@ impl TtlCache {
     }
 }
 
+/// キー別ロック表。同一キー処理の合流（in-flight dedupe）に使う。
+/// ガードが落ちた時点で他に待っている人が居なければ表から消すので、
+/// キーが無限に溜まらない。
+pub struct KeyLocks {
+    map: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+        >,
+    >,
+}
+
+/// キー別ロックのガード。drop 時に表の掃除もする。
+pub struct KeyLockGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    map: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+        >,
+    >,
+    key: String,
+    inner: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for KeyLockGuard {
+    fn drop(&mut self) {
+        let mut map = lock(&self.map);
+        // 表の中の参照 + 自分の参照（inner と OwnedMutexGuard）だけなら、
+        // 待っている人は居ない。待っている人が居ればその分だけ多い。
+        if Arc::strong_count(&self.inner) <= 3 {
+            if let Some(current) = map.get(&self.key) {
+                if Arc::ptr_eq(current, &self.inner) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+impl KeyLocks {
+    pub fn new() -> Self {
+        Self {
+            map: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// 同一キーの処理が終わるまで待ってからロックを取る。
+    pub async fn lock(&self, key: &str) -> KeyLockGuard {
+        let inner = {
+            let mut map = lock(&self.map);
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = inner.clone().lock_owned().await;
+        KeyLockGuard {
+            _guard: guard,
+            map: self.map.clone(),
+            key: key.to_string(),
+            inner,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        lock(&self.map).len()
+    }
+}
+
+impl Default for KeyLocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// サーバー内部で共有する状態。
 pub struct AppState {
     pub config: AppConfig,
     pub http: reqwest::Client,
     /// prepare（ダウンロード）の同時実行上限
     pub prepare_semaphore: Arc<tokio::sync::Semaphore>,
-    /// 同一曲prepareの合流用キー別ロック
-    pub prepare_locks:
-        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// yt-dlp 起動全般（検索・候補・解決・prepare）の同時実行上限
+    pub ytdlp_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 歌詞取得の同時実行上限
+    pub lyrics_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 同一キー処理の合流用ロック表（prepare / 検索 / 歌詞 / 解決）
+    pub key_locks: KeyLocks,
+    /// 状態ファイル保存の直列化
+    pub state_lock: tokio::sync::Mutex<()>,
+    /// yt-dlp バージョンのキャッシュ（毎回 spawn しない）
+    pub version_cache:
+        std::sync::Mutex<Option<(std::time::Instant, String)>>,
     pub search_cache: TtlCache,
     pub lyrics_cache: TtlCache,
     pub sponsor_cache: TtlCache,
 }
 
+/// リダイレクト先が内部アドレス（ループバック／プライベート／
+/// リンクローカル）なら追わない。Invidious 等の第三者サーバー経由で
+/// LAN 内へリクエストを飛ばされる SSRF を防ぐ。
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("リダイレクトが多すぎます");
+        }
+        match attempt.url().host_str() {
+            Some(host) if !ytdlp::is_private_host(host) => attempt.follow(),
+            _ => attempt.error("内部アドレスへのリダイレクトは許可しません"),
+        }
+    })
+}
+
 impl AppState {
     pub fn new(config: AppConfig) -> Arc<Self> {
+        // 構築に失敗したら黙って劣化させず、起動時に気付けるよう落とす
         let http = reqwest::Client::builder()
             .user_agent(ytdlp::BROWSER_UA)
             .timeout(std::time::Duration::from_secs(30))
@@ -287,31 +417,76 @@ impl AppState {
             .tcp_keepalive(std::time::Duration::from_secs(60))
             .gzip(true)
             .brotli(true)
+            .redirect(redirect_policy())
             .build()
-            .unwrap_or_default();
+            .expect("HTTPクライアントを構築できませんでした");
         Arc::new(Self {
             config,
             http,
             prepare_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
-            prepare_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ytdlp_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            lyrics_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            key_locks: KeyLocks::new(),
+            state_lock: tokio::sync::Mutex::new(()),
+            version_cache: std::sync::Mutex::new(None),
             search_cache: TtlCache::new(100),
             lyrics_cache: TtlCache::new(100),
             sponsor_cache: TtlCache::new(200),
         })
     }
-
-    /// 同一キーprepare用のロックを取り出す（無ければ作る）。
-    pub fn prepare_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.prepare_locks.lock().unwrap();
-        map.entry(key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
 }
 
 /// 指定アドレスでAPIサーバーを起動する（原則 127.0.0.1 のみで使う）。
 pub async fn serve(config: AppConfig, addr: std::net::SocketAddr) -> std::io::Result<()> {
+    if !addr.ip().is_loopback() {
+        eprintln!(
+            "[警告] {addr} で待ち受けます。このAPIは認証が無いので、\
+             ローカル以外へ公開すると同じネットワークの他端末から操作できます"
+        );
+    }
     config.ensure_dirs()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(config)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn key_locks_do_not_accumulate() {
+        let locks = KeyLocks::new();
+        for i in 0..50 {
+            let _guard = locks.lock(&format!("key-{i}")).await;
+        }
+        assert_eq!(locks.len(), 0);
+        // 同一キーで待っている人が居る間は表に残り、最後に消える
+        let first = locks.lock("same").await;
+        let locks_ref = &locks;
+        let waiter = async move {
+            let _g = locks_ref.lock("same").await;
+        };
+        tokio::pin!(waiter);
+        assert!(futures_poll_once(&mut waiter).await.is_none());
+        assert_eq!(locks.len(), 1);
+        drop(first);
+        waiter.await;
+        assert_eq!(locks.len(), 0);
+    }
+
+    async fn futures_poll_once<F: std::future::Future>(
+        fut: &mut std::pin::Pin<&mut F>,
+    ) -> Option<F::Output> {
+        use std::task::{Context, Poll, Wake};
+        struct Nop;
+        impl Wake for Nop {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Arc::new(Nop).into();
+        let mut cx = Context::from_waker(&waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        }
+    }
 }

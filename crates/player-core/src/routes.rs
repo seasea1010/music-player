@@ -3,7 +3,7 @@
 use crate::{lyrics, ytdlp, AppConfig, AppState};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -17,6 +17,28 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 const MAX_UPLOAD_BYTES: usize = 1024 * 1024 * 1024; // 1GB
 
 pub fn router(config: AppConfig) -> Router {
+    // Tauriシェル経由（router() を merge する形）でも
+    // data / library / .cache が揃うよう、ここで作る
+    if let Err(e) = config.ensure_dirs() {
+        eprintln!("[起動] フォルダを作れませんでした: {e}");
+    }
+    // キャッシュの定期prune（1時間ごと）
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let cache_dir = config.cache_dir();
+        handle.spawn(async move {
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.tick().await; // 起動直後は ensure_dirs で済んでいる
+            loop {
+                interval.tick().await;
+                let dir = cache_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::prune_cache(&dir)
+                })
+                .await;
+            }
+        });
+    }
     let state = AppState::new(config);
     Router::new()
         .route("/api/resolve", post(api_resolve))
@@ -54,7 +76,9 @@ fn ok(extra: Value) -> Response {
 
 fn err(message: impl Into<String>, status: StatusCode) -> Response {
     let message = message.into();
-    eprintln!("[エラー] {message}");
+    // ログにも長文・パス混じりの文面をそのまま残さない
+    let logged: String = message.chars().take(200).collect();
+    eprintln!("[エラー] {logged}");
     (
         status,
         Json(json!({ "ok": false, "error": message })),
@@ -66,26 +90,94 @@ fn bad_request(message: impl Into<String>) -> Response {
     err(message, StatusCode::BAD_REQUEST)
 }
 
-/// リクエストボディをJSONとして読む。壊れていれば空オブジェクト（Python版 _json と同じ）。
-async fn json_body(req: Request) -> Value {
-    let bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return json!({}),
-    };
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}))
+/// リクエストボディをJSONとして読む。
+/// 壊れたJSON・大きすぎるボディ・JSON以外のContent-Typeは
+/// 空オブジェクトに化けさせず、理由付きで400にする。
+async fn json_body(req: Request) -> Result<Value, Response> {
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.starts_with("application/json") {
+        return Err(bad_request(
+            "Content-Typeはapplication/jsonで送ってね",
+        ));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|_| bad_request("リクエストが大きすぎます（16MBまで）"))?;
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| bad_request("JSONの形式が壊れています"))
 }
 
-/// POSTはローカルOriginからだけ許可（外部サイトからの操作を弾く）。
+/// 全メソッドで Host を検証し（DNSリバインディング対策）、
+/// Origin がある場合はローカルOriginだけ許可する（CSRF対策）。
+/// GETでも yt-dlp 起動や状態読み取りがあるので例外を作らない。
 async fn local_only(req: Request, next: Next) -> Response {
-    if req.method() == Method::POST {
-        if let Some(origin) = req.headers().get(header::ORIGIN) {
-            let origin = origin.to_str().unwrap_or("");
-            if !origin.is_empty() && !is_local_origin(origin) {
-                return err("許可されていない送信元です", StatusCode::FORBIDDEN);
-            }
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(is_local_host)
+        .unwrap_or(false);
+    if !host_ok {
+        return err("許可されていない送信元です", StatusCode::FORBIDDEN);
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        if origin.is_empty() || !is_local_origin(origin) {
+            return err("許可されていない送信元です", StatusCode::FORBIDDEN);
         }
     }
-    next.run(req).await
+    // ブラウザが付ける Sec-Fetch-Site が cross-site なら外部サイト発
+    if let Some(site) = req.headers().get("sec-fetch-site") {
+        if site.to_str().unwrap_or("") == "cross-site" {
+            return err("許可されていない送信元です", StatusCode::FORBIDDEN);
+        }
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+/// Host ヘッダー（host[:port] / [::1][:port]）がローカルかどうか。
+fn is_local_host(host_header: &str) -> bool {
+    let host = parse_authority_host(host_header);
+    matches!(host.as_deref(), Some("127.0.0.1" | "localhost" | "::1"))
+}
+
+/// authority 文字列からホスト部分だけを取り出す。
+fn parse_authority_host(authority: &str) -> Option<String> {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        // [::1] / [::1]:port 形式
+        let (host, tail) = rest.split_once(']')?;
+        if tail.is_empty() || tail.starts_with(':') {
+            return Some(host.to_ascii_lowercase());
+        }
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
 }
 
 fn is_local_origin(origin: &str) -> bool {
@@ -95,21 +187,21 @@ fn is_local_origin(origin: &str) -> bool {
     let Some(rest) = rest else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.rsplit(':').last().unwrap_or(host_port);
-    // ポート付きなら host:port 形式。ホスト部分だけ取り出す
-    let host = if host_port.matches(':').count() == 1 {
-        host_port.split(':').next().unwrap_or(host_port)
-    } else {
-        host
-    };
-    host == "127.0.0.1" || host == "localhost"
+    let authority = rest.split('/').next().unwrap_or("");
+    // パス付きOriginは通常あり得ない。authorityだけを見る
+    match parse_authority_host(authority).as_deref() {
+        Some("127.0.0.1" | "localhost" | "::1") => true,
+        _ => false,
+    }
 }
 
 // ===== 曲取得・検索 =====
 
 async fn api_resolve(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let data = json_body(req).await;
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let query = data
         .get("query")
         .and_then(Value::as_str)
@@ -119,8 +211,21 @@ async fn api_resolve(State(state): State<Arc<AppState>>, req: Request) -> Respon
     if query.is_empty() {
         return bad_request("曲名かURLを入力してね");
     }
+    if let Err(e) = ytdlp::validate_query(&query) {
+        return bad_request(e);
+    }
     let is_playlist = data.get("playlist").and_then(Value::as_bool) == Some(true)
         || (query.contains("list=") && !query.contains("watch?v="));
+    // 同一クエリの同時解決は合流させ、yt-dlp起動は全体上限の中で行う
+    let _key_guard = state
+        .key_locks
+        .lock(&format!("resolve:{is_playlist}:{query}"))
+        .await;
+    let _permit = state
+        .ytdlp_semaphore
+        .acquire()
+        .await
+        .expect("semaphore closed");
     if is_playlist {
         match ytdlp::resolve_playlist(&state.config, &query).await {
             Ok((name, tracks)) => ok(json!({ "name": name, "tracks": tracks })),
@@ -135,7 +240,10 @@ async fn api_resolve(State(state): State<Arc<AppState>>, req: Request) -> Respon
 }
 
 async fn api_prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let data = json_body(req).await;
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let track = data.get("track").cloned().unwrap_or_else(|| json!({}));
     if let Some(file) = track.get("file").and_then(Value::as_str) {
         if !file.is_empty() {
@@ -144,11 +252,8 @@ async fn api_prepare(State(state): State<Arc<AppState>>, req: Request) -> Respon
             } else {
                 state.config.cache_dir()
             };
-            let name = std::path::Path::new(file)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if dir.join(&name).is_file() {
+            // area配下の実ファイル（symlinkで外を指さない）だけ即返す
+            if ytdlp::file_within(&dir, file).is_some() {
                 return ok(json!({ "track": track }));
             }
         }
@@ -160,18 +265,28 @@ async fn api_prepare(State(state): State<Arc<AppState>>, req: Request) -> Respon
         .or_else(|| track.get("title").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
+    if query.is_empty() {
+        return bad_request("曲が指定されていません");
+    }
+    if let Err(e) = ytdlp::validate_query(&query) {
+        return bad_request(e);
+    }
     // 同一曲の同時prepareは合流させる（キー別ロックで直列化し、
-    // 後続はキャッシュ索引ヒットで即返る）。同時実行は最大3本。
+    // 後続はキャッシュ索引ヒットで即返る）。同時実行は全体上限の中。
     let key = track
         .get("video_id")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| ytdlp::is_video_id(s))
         .unwrap_or(&query)
         .to_string();
-    let key_lock = state.prepare_lock(&key);
-    let _key_guard = key_lock.lock().await;
-    let _permit = state
+    let _key_guard = state.key_locks.lock(&format!("prepare:{key}")).await;
+    let _prepare_permit = state
         .prepare_semaphore
+        .acquire()
+        .await
+        .expect("semaphore closed");
+    let _permit = state
+        .ytdlp_semaphore
         .acquire()
         .await
         .expect("semaphore closed");
@@ -189,6 +304,9 @@ async fn api_search(
     if q.is_empty() {
         return ok(json!({ "tracks": [] }));
     }
+    if q.chars().count() > 200 {
+        return bad_request("検索語が長すぎます");
+    }
     let key = format!("search:{}", q.to_lowercase());
     if let Some(hit) = state
         .search_cache
@@ -196,6 +314,19 @@ async fn api_search(
     {
         return ok(json!({ "tracks": hit }));
     }
+    // 同一検索の同時実行は合流させ、後続はキャッシュで即返す
+    let _key_guard = state.key_locks.lock(&key).await;
+    if let Some(hit) = state
+        .search_cache
+        .get_ttl(&key, std::time::Duration::from_secs(300))
+    {
+        return ok(json!({ "tracks": hit }));
+    }
+    let _permit = state
+        .ytdlp_semaphore
+        .acquire()
+        .await
+        .expect("semaphore closed");
     match ytdlp::search_tracks(&state.config, &state.http, q, 12).await {
         Ok(tracks) => {
             let value = serde_json::to_value(&tracks).unwrap_or_else(|_| json!([]));
@@ -211,7 +342,7 @@ async fn api_suggest(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let q = params.get("q").map(|s| s.trim()).unwrap_or("");
-    if q.is_empty() || q.starts_with("http") {
+    if q.is_empty() || q.starts_with("http") || q.chars().count() > 100 {
         return ok(json!({ "items": [] }));
     }
     let key = format!("suggest:{}", q.to_lowercase());
@@ -221,6 +352,17 @@ async fn api_suggest(
     {
         return ok(json!({ "items": hit }));
     }
+    let _key_guard = state.key_locks.lock(&key).await;
+    if let Some(hit) = state
+        .search_cache
+        .get_ttl(&key, std::time::Duration::from_secs(300))
+    {
+        return ok(json!({ "items": hit }));
+    }
+    // 候補検索で本検索・再生を圧迫しないよう、空きが無ければ諦める
+    let Ok(_permit) = state.ytdlp_semaphore.try_acquire() else {
+        return ok(json!({ "items": [] }));
+    };
     match ytdlp::search_tracks(&state.config, &state.http, q, 6).await {
         Ok(tracks) => {
             let items: Vec<Value> = tracks
@@ -238,26 +380,49 @@ async fn api_suggest(
 // ===== 歌詞・SponsorBlock =====
 
 async fn api_lyrics(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let data = json_body(req).await;
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let track = data.get("track").cloned().unwrap_or_else(|| json!({}));
     let source = data
         .get("source")
         .and_then(Value::as_str)
         .unwrap_or("auto")
         .to_string();
-    let track_key = ["video_id", "id", "title"]
-        .iter()
-        .filter_map(|k| track.get(k).and_then(Value::as_str))
-        .find(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_string();
-    let key = format!("{track_key}|{source}");
-    // okは30分、notfoundは10分保持（保存時にTTLを分けるため
-    // 取得時は長い方で見て、notfoundは保存時刻+10分で切る）
-    if let Some(hit) = state
-        .lyrics_cache
-        .get_ttl(&key, std::time::Duration::from_secs(1800))
+    if source.chars().count() > 64
+        || !source
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
     {
+        return bad_request("歌詞ソース指定が不正です");
+    }
+    // 同名異曲で歌詞が混ざらないよう artist / duration もキーに入れる
+    let field = |name: &str| {
+        track
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    let duration = track
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite())
+        .map(|d| d.round() as i64)
+        .unwrap_or(0);
+    let key = format!(
+        "{}|{}|{}|{}|{source}",
+        field("video_id"),
+        field("title"),
+        field("artist"),
+        duration
+    );
+    let cached = |state: &AppState| -> Option<Value> {
+        // okは30分、notfoundは10分保持
+        let hit = state
+            .lyrics_cache
+            .get_ttl(&key, std::time::Duration::from_secs(1800))?;
         let notfound = hit.get("status").and_then(Value::as_str) == Some("notfound");
         if !notfound
             || state
@@ -265,9 +430,24 @@ async fn api_lyrics(State(state): State<Arc<AppState>>, req: Request) -> Respons
                 .get_ttl(&key, std::time::Duration::from_secs(600))
                 .is_some()
         {
-            return ok(json!({ "lyrics": hit }));
+            Some(hit)
+        } else {
+            None
         }
+    };
+    if let Some(hit) = cached(&state) {
+        return ok(json!({ "lyrics": hit }));
     }
+    // 同一曲の歌詞取得は合流させ、同時実行にも上限を付ける
+    let _key_guard = state.key_locks.lock(&format!("lyrics:{key}")).await;
+    if let Some(hit) = cached(&state) {
+        return ok(json!({ "lyrics": hit }));
+    }
+    let _permit = state
+        .lyrics_semaphore
+        .acquire()
+        .await
+        .expect("semaphore closed");
     match lyrics::fetch_lyrics(&track, &source).await {
         Ok(result) => {
             state.lyrics_cache.put(key, result.clone());
@@ -278,12 +458,29 @@ async fn api_lyrics(State(state): State<Arc<AppState>>, req: Request) -> Respons
 }
 
 async fn api_sponsorblock(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let data = json_body(req).await;
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let video_id = data
         .get("video_id")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // 不正IDはキャッシュにも外部照会にも回さない
+    if !ytdlp::is_video_id(&video_id) {
+        return ok(json!({ "segments": [] }));
+    }
+    if let Some(hit) = state
+        .sponsor_cache
+        .get_ttl(&video_id, std::time::Duration::from_secs(3600))
+    {
+        return ok(json!({ "segments": hit }));
+    }
+    let _key_guard = state
+        .key_locks
+        .lock(&format!("sponsor:{video_id}"))
+        .await;
     if let Some(hit) = state
         .sponsor_cache
         .get_ttl(&video_id, std::time::Duration::from_secs(3600))
@@ -296,18 +493,14 @@ async fn api_sponsorblock(State(state): State<Arc<AppState>>, req: Request) -> R
     ok(json!({ "segments": value }))
 }
 
+/// SponsorBlock をハッシュプレフィックス照会で引く。
+/// video_id そのものを外部へ送らない（SHA-256 の先頭4桁だけ）。
 async fn sponsor_segments(http: &reqwest::Client, video_id: &str) -> Vec<Value> {
-    let valid = video_id.len() == 11
-        && video_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !valid {
-        return vec![];
-    }
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(video_id.as_bytes());
+    let prefix = format!("{:02x}{:02x}", hash[0], hash[1]);
     let url = format!(
-        "https://sponsor.ajay.app/api/skipSegments?videoID={video_id}\
-         &categories=%5B%22sponsor%22%2C%22selfpromo%22%2C%22interaction%22\
-         %2C%22intro%22%2C%22outro%22%2C%22music_offtopic%22%5D"
+        "https://sponsor.ajay.app/api/skipSegments/{prefix}         ?categories=%5B%22sponsor%22%2C%22selfpromo%22%2C%22interaction%22         %2C%22intro%22%2C%22outro%22%2C%22music_offtopic%22%5D"
     );
     let Ok(resp) = http
         .get(&url)
@@ -317,36 +510,116 @@ async fn sponsor_segments(http: &reqwest::Client, video_id: &str) -> Vec<Value> 
     else {
         return vec![];
     };
-    let Ok(data) = resp.json::<Value>().await else {
+    if !resp.status().is_success() {
+        return vec![];
+    }
+    let Ok(body) = ytdlp::read_body_capped(resp, 1024 * 1024).await else {
+        return vec![];
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
         return vec![];
     };
     let Some(list) = data.as_array() else {
         return vec![];
     };
-    list.iter()
-        .filter_map(|s| {
-            let seg = s.get("segment")?.as_array()?;
-            Some(json!({
-                "start": seg.first().cloned().unwrap_or(json!(0)),
-                "end": seg.get(1).cloned().unwrap_or(json!(0)),
-                "category": s.get("category").and_then(Value::as_str).unwrap_or(""),
-            }))
-        })
-        .collect()
+    const CATEGORIES: &[&str] = &[
+        "sponsor",
+        "selfpromo",
+        "interaction",
+        "intro",
+        "outro",
+        "music_offtopic",
+    ];
+    // ハッシュ照会の応答は [{videoID, segments:[...]}] 形式。
+    // 自分の videoID のものだけ拾う。
+    let mut out = Vec::new();
+    for entry in list {
+        if entry.get("videoID").and_then(Value::as_str) != Some(video_id) {
+            continue;
+        }
+        let Some(segments) = entry.get("segments").and_then(Value::as_array) else {
+            continue;
+        };
+        for s in segments {
+            let Some(seg) = s.get("segment").and_then(Value::as_array) else {
+                continue;
+            };
+            let start = seg.first().and_then(Value::as_f64);
+            let end = seg.get(1).and_then(Value::as_f64);
+            let category = s.get("category").and_then(Value::as_str).unwrap_or("");
+            if let (Some(start), Some(end)) = (start, end) {
+                if start.is_finite()
+                    && end.is_finite()
+                    && start >= 0.0
+                    && end > start
+                    && end - start <= 3600.0
+                    && CATEGORIES.contains(&category)
+                {
+                    out.push(json!({
+                        "start": start,
+                        "end": end,
+                        "category": category,
+                    }));
+                }
+            }
+        }
+    }
+    out
 }
 
 // ===== アップロード・メディア配信 =====
 
+const MAX_UPLOAD_FILES: usize = 100;
+
+/// 先頭バイトで音声ファイルらしいか確認する（拡張子偽装対策）。
+fn sniff_audio(head: &[u8], ext: &str) -> bool {
+    let starts = |magic: &[u8]| head.starts_with(magic);
+    match ext {
+        "mp3" => starts(b"ID3") || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0),
+        "flac" => starts(b"fLaC"),
+        "ogg" | "opus" => starts(b"OggS"),
+        "wav" => head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE",
+        "aiff" | "aif" => {
+            head.len() >= 12 && &head[0..4] == b"FORM" && &head[8..11] == b"AIF"
+        }
+        "m4a" | "mp4" | "aac" => {
+            (head.len() >= 8 && &head[4..8] == b"ftyp")
+                || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xF6 == 0xF0)
+        }
+        "webm" => starts(&[0x1A, 0x45, 0xDF, 0xA3]),
+        _ => false,
+    }
+}
+
 async fn api_upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> Response {
+    let _ = tokio::fs::create_dir_all(state.config.library_dir()).await;
     let mut tracks: Vec<Value> = Vec::new();
+    // 途中失敗時に孤児ファイルを残さないよう、作ったものを全部覚える
+    let mut created: Vec<std::path::PathBuf> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut file_count: usize = 0;
+
+    macro_rules! fail {
+        ($message:expr) => {{
+            for path in &created {
+                let _ = std::fs::remove_file(path);
+            }
+            return bad_request($message);
+        }};
+    }
+
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(e) => return bad_request(format!("アップロードに失敗しました: {e}")),
+            Err(e) => fail!(format!("アップロードに失敗しました: {e}")),
         };
         if field.name() != Some("files") {
             continue;
+        }
+        file_count += 1;
+        if file_count > MAX_UPLOAD_FILES {
+            fail!(format!("一度に取り込めるのは{MAX_UPLOAD_FILES}ファイルまでだよ"));
         }
         let filename = field.file_name().unwrap_or("audio").to_string();
         let base_name = std::path::Path::new(&filename)
@@ -359,24 +632,42 @@ async fn api_upload(State(state): State<Arc<AppState>>, mut multipart: Multipart
             .unwrap_or_default();
         let mut field = field;
         if !ytdlp::is_audio_ext(&ext) {
-            // 対応外は読み捨てる
-            while let Ok(Some(_)) = field.chunk().await {}
+            // 対応外は読み捨てる（全体上限には数える）
+            loop {
+                match field.chunk().await {
+                    Ok(Some(chunk)) => {
+                        total_bytes += chunk.len();
+                        if total_bytes > MAX_UPLOAD_BYTES {
+                            fail!("ファイルが大きすぎます（合計1GBまで）".to_string());
+                        }
+                    }
+                    _ => break,
+                }
+            }
             continue;
         }
         let stored = format!("{}.{}", &uuid::Uuid::new_v4().simple().to_string()[..16], ext);
         let path = state.config.library_dir().join(&stored);
         let mut file = match tokio::fs::File::create(&path).await {
             Ok(f) => f,
-            Err(e) => return bad_request(format!("アップロードに失敗しました: {e}")),
+            Err(e) => fail!(format!("アップロードに失敗しました: {e}")),
         };
+        created.push(path.clone());
         let mut size: usize = 0;
+        let mut head: Vec<u8> = Vec::new();
         let mut write_error: Option<String> = None;
         loop {
             match field.chunk().await {
                 Ok(Some(chunk)) => {
                     size += chunk.len();
-                    if size > MAX_UPLOAD_BYTES {
-                        write_error = Some("ファイルが大きすぎます（1GBまで）".to_string());
+                    total_bytes += chunk.len();
+                    if head.len() < 16 {
+                        let take = (16 - head.len()).min(chunk.len());
+                        head.extend_from_slice(&chunk[..take]);
+                    }
+                    if total_bytes > MAX_UPLOAD_BYTES {
+                        write_error =
+                            Some("ファイルが大きすぎます（合計1GBまで）".to_string());
                         break;
                     }
                     use tokio::io::AsyncWriteExt;
@@ -394,12 +685,23 @@ async fn api_upload(State(state): State<Arc<AppState>>, mut multipart: Multipart
         }
         drop(file);
         if let Some(message) = write_error {
+            fail!(message);
+        }
+        if size == 0 {
             let _ = std::fs::remove_file(&path);
-            return bad_request(message);
+            created.retain(|p| p != &path);
+            continue;
+        }
+        if !sniff_audio(&head, &ext) {
+            let _ = std::fs::remove_file(&path);
+            created.retain(|p| p != &path);
+            continue;
         }
         let converted = ytdlp::ensure_playable(&state.config, &path).await;
         let stored = if converted != path {
+            created.push(converted.clone());
             let _ = std::fs::remove_file(&path);
+            created.retain(|p| p != &path);
             converted
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -427,12 +729,15 @@ async fn api_upload(State(state): State<Arc<AppState>>, mut multipart: Multipart
         }));
     }
     if tracks.is_empty() {
+        for path in &created {
+            let _ = std::fs::remove_file(path);
+        }
         return bad_request("対応している音声ファイルがありませんでした");
     }
     ok(json!({ "tracks": tracks }))
 }
 
-/// Rangeヘッダーを (開始, 終了) に解釈する。無効ならNone（全体配信）。
+/// Rangeヘッダーを (開始, 終了) に解釈する。無効ならNone。
 fn parse_range(header_value: &str, total: u64) -> Option<(u64, u64)> {
     let spec = header_value.strip_prefix("bytes=")?.trim();
     // 複数範囲は先頭だけ扱う
@@ -450,14 +755,14 @@ fn parse_range(header_value: &str, total: u64) -> Option<(u64, u64)> {
         let start = total.saturating_sub(n);
         return Some((start, total - 1));
     }
-    let start: u64 = start_s.parse().ok()?;
+    let start: u64 = start_s.trim().parse().ok()?;
     if start >= total {
         return None;
     }
-    let end: u64 = if end_s.is_empty() {
+    let end: u64 = if end_s.trim().is_empty() {
         total - 1
     } else {
-        end_s.parse::<u64>().ok()?.min(total - 1)
+        end_s.trim().parse::<u64>().ok()?.min(total - 1)
     };
     if end < start {
         return None;
@@ -475,15 +780,10 @@ async fn media(
         "cache" => state.config.cache_dir(),
         _ => return err("見つかりません", StatusCode::NOT_FOUND),
     };
-    // パストラバーサル防止: ファイル名部分だけ使う
-    let name = std::path::Path::new(&name)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if name.is_empty() {
+    // area配下の実ファイルだけ配信（トラバーサル・symlink脱出防止）
+    let Some(path) = ytdlp::file_within(&dir, &name) else {
         return err("見つかりません", StatusCode::NOT_FOUND);
-    }
-    let path = dir.join(&name);
+    };
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(_) => return err("見つかりません", StatusCode::NOT_FOUND),
@@ -493,26 +793,34 @@ async fn media(
         _ => return err("見つかりません", StatusCode::NOT_FOUND),
     };
     let total = meta.len();
-    let mtime = meta
+    // ETag はサイズ＋mtime（ナノ秒）で、同秒差し替えでも変わる
+    let mtime_nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let etag = format!("\"{total}-{mtime}\"");
-    if headers
+    let etag = format!("\"{total}-{mtime_nanos}\"");
+    let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim() == etag)
-        .unwrap_or(false)
-    {
+        .map(|v| {
+            v.split(',')
+                .any(|candidate| candidate.trim() == etag || candidate.trim() == "*")
+        })
+        .unwrap_or(false);
+    if if_none_match {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        resp.headers_mut()
-            .insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
-        resp.headers_mut().insert(
+        let h = resp.headers_mut();
+        h.insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+        h.insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=86400"),
+            HeaderValue::from_static("private, max-age=300"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
         );
         return resp;
     }
@@ -520,16 +828,25 @@ async fn media(
         .first_or_octet_stream()
         .to_string();
 
-    let range = headers
-        .get(header::RANGE)
+    // If-Range が現在のETagと違う場合はRangeを無視して全体を返す
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let if_range_ok = headers
+        .get(header::IF_RANGE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_range(v, total));
+        .map(|v| v.trim() == etag)
+        .unwrap_or(true);
+    let range = if if_range_ok {
+        range_header.and_then(|v| parse_range(v, total))
+    } else {
+        None
+    };
 
     let (status, start, length) = match range {
         Some((start, end)) => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
         None => {
             // Range指定があったのに解釈できない場合は416
-            if headers.contains_key(header::RANGE) && total > 0 {
+            // （空ファイルへのRangeも含む）
+            if range_header.is_some() && if_range_ok {
                 let mut resp = err("範囲が不正です", StatusCode::RANGE_NOT_SATISFIABLE);
                 resp.headers_mut().insert(
                     header::CONTENT_RANGE,
@@ -554,9 +871,23 @@ async fn media(
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
+        HeaderValue::from_static("private, max-age=300"),
     );
     h.insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+    // アップロード偽装ファイルが同一オリジンでHTMLとして
+    // 解釈されないよう、スニッフィング禁止＋CSPで固める
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
     if status == StatusCode::PARTIAL_CONTENT {
         h.insert(
             header::CONTENT_RANGE,
@@ -576,33 +907,80 @@ async fn api_state_get(State(state): State<Arc<AppState>>) -> Response {
             Ok(state_value) => ok(json!({ "state": state_value })),
             Err(e) => {
                 eprintln!("[状態] 保存データが壊れているので退避します: {e}");
-                let broken = path.with_extension("json.broken");
+                // 退避先は一意にして、前の退避を上書きしない
+                let broken = path.with_extension(format!(
+                    "json.broken-{}",
+                    uuid::Uuid::new_v4().simple()
+                ));
                 let _ = tokio::fs::rename(&path, &broken).await;
-                ok(json!({ "state": Value::Null }))
+                ok(json!({
+                    "state": Value::Null,
+                    "warning": "保存データが壊れていたので退避しました",
+                }))
             }
         },
-        Err(_) => ok(json!({ "state": Value::Null })),
+        // ファイルが無いときだけ「初期状態」。権限エラー等を null に
+        // 化けさせると、フロントの次の保存で既存データを消してしまう。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ok(json!({ "state": Value::Null }))
+        }
+        Err(e) => err(
+            format!("保存データを読めませんでした: {e}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
     }
 }
 
 async fn api_state_post(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let data = json_body(req).await;
-    let Some(state_value) = data.get("state").filter(|s| s.is_object()) else {
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(state_value) = data.get("state").filter(|s| s.is_object()).cloned() else {
         return bad_request("保存データが不正です");
     };
+    // 保存同士を直列化し、一意tmp→fsync→renameで原子的に書く
+    let _guard = state.state_lock.lock().await;
     let path = state.config.state_path();
-    if let Some(parent) = path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
+    let text = match serde_json::to_string(&state_value) {
+        Ok(t) => t,
+        Err(_) => return bad_request("保存データが不正です"),
+    };
+    let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)?;
+            // rename 自体の永続化（Unix）
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => ok(json!({})),
+        Ok(Err(e)) => bad_request(format!("保存に失敗しました: {e}")),
+        Err(_) => err("保存に失敗しました", StatusCode::INTERNAL_SERVER_ERROR),
     }
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string(state_value).unwrap_or_else(|_| "{}".to_string());
-    if let Err(e) = tokio::fs::write(&tmp, text).await {
-        return bad_request(format!("保存に失敗しました: {e}"));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
-        return bad_request(format!("保存に失敗しました: {e}"));
-    }
-    ok(json!({}))
 }
 
 // ===== キャッシュ =====
@@ -627,52 +1005,124 @@ fn dir_stats(dir: &std::path::Path, exclude_index: bool) -> (u64, u64) {
 }
 
 async fn api_cache(State(state): State<Arc<AppState>>) -> Response {
-    let (cache_bytes, cache_count) = dir_stats(&state.config.cache_dir(), true);
-    let (library_bytes, _) = dir_stats(&state.config.library_dir(), false);
+    let cache_dir = state.config.cache_dir();
+    let library_dir = state.config.library_dir();
+    let stats = tokio::task::spawn_blocking(move || {
+        let (cache_bytes, cache_count) = dir_stats(&cache_dir, true);
+        let (library_bytes, _) = dir_stats(&library_dir, false);
+        (cache_bytes, cache_count, library_bytes)
+    })
+    .await
+    .unwrap_or((0, 0, 0));
     ok(json!({
-        "cache_bytes": cache_bytes,
-        "cache_count": cache_count,
-        "library_bytes": library_bytes,
+        "cache_bytes": stats.0,
+        "cache_count": stats.1,
+        "library_bytes": stats.2,
     }))
 }
 
 async fn api_cache_clear(State(state): State<Arc<AppState>>) -> Response {
-    let mut removed = 0u64;
-    if let Ok(entries) = std::fs::read_dir(state.config.cache_dir()) {
-        for e in entries.flatten() {
-            if e.file_name() == "index.json" {
-                continue;
-            }
-            if std::fs::remove_file(e.path()).is_ok() {
-                removed += 1;
+    // ダウンロード中・再生取得中のファイルを消さないよう、
+    // prepare の許可を全部取ってから消す
+    let _permits = state
+        .prepare_semaphore
+        .acquire_many(3)
+        .await
+        .expect("semaphore closed");
+    let cache_dir = state.config.cache_dir();
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            for e in entries.flatten() {
+                if e.file_name() == "index.json" {
+                    continue;
+                }
+                // ディレクトリは消さない（想定外のものに触らない）
+                let is_file = e
+                    .file_type()
+                    .map(|t| t.is_file() || t.is_symlink())
+                    .unwrap_or(false);
+                if is_file && std::fs::remove_file(e.path()).is_ok() {
+                    removed += 1;
+                }
             }
         }
-    }
-    ytdlp::clear_cache_index(&state.config);
+        removed
+    })
+    .await
+    .unwrap_or(0);
+    ytdlp::clear_cache_index(&state.config).await;
     ok(json!({ "removed": removed }))
 }
 
 // ===== バージョン・更新・フォルダ =====
 
 async fn api_version(State(state): State<Arc<AppState>>) -> Response {
-    let yt_dlp = ytdlp::ytdlp_version(&state.config).await;
+    // バージョン取得で毎回 yt-dlp を spawn しない（5分キャッシュ＋合流）
+    let cached = {
+        let cache = crate::lock(&state.version_cache);
+        cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(300))
+            .map(|(_, v)| v.clone())
+    };
+    let yt_dlp = match cached {
+        Some(v) => v,
+        None => {
+            let _key_guard = state.key_locks.lock("version").await;
+            let cached = {
+                let cache = crate::lock(&state.version_cache);
+                cache
+                    .as_ref()
+                    .filter(|(at, _)| {
+                        at.elapsed() < std::time::Duration::from_secs(300)
+                    })
+                    .map(|(_, v)| v.clone())
+            };
+            match cached {
+                Some(v) => v,
+                None => {
+                    let v = ytdlp::ytdlp_version(&state.config).await;
+                    if v != "不明" {
+                        *crate::lock(&state.version_cache) =
+                            Some((std::time::Instant::now(), v.clone()));
+                    }
+                    v
+                }
+            }
+        }
+    };
     ok(json!({
         "runtime": "rust",
         "version": env!("CARGO_PKG_VERSION"),
         "yt_dlp": yt_dlp,
+        "cookies_in_use": ytdlp::cookies_in_use(&state.config),
         "platform": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
     }))
 }
 
 async fn api_update_ytdlp(State(state): State<Arc<AppState>>) -> Response {
+    // 実行中の yt-dlp（検索・ダウンロード等）が終わるまで待ってから
+    // 更新する。更新中にバイナリを差し替えない。
+    let _permits = state
+        .ytdlp_semaphore
+        .acquire_many(4)
+        .await
+        .expect("semaphore closed");
     match ytdlp::ytdlp_update(&state.config).await {
-        Ok(message) => ok(json!({ "message": message })),
+        Ok(message) => {
+            *crate::lock(&state.version_cache) = None;
+            ok(json!({ "message": message }))
+        }
         Err(e) => bad_request(e),
     }
 }
 
 async fn api_open_folder(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let data = json_body(req).await;
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let name = data.get("name").and_then(Value::as_str).unwrap_or("");
     let path = match name {
         "cache" => state.config.cache_dir(),
@@ -682,9 +1132,10 @@ async fn api_open_folder(State(state): State<Arc<AppState>>, req: Request) -> Re
         _ => return bad_request("不明なフォルダです"),
     };
     let _ = std::fs::create_dir_all(&path);
-    match open_folder(&path) {
-        Ok(()) => ok(json!({})),
-        Err(e) => bad_request(format!("開けませんでした: {e}")),
+    match tokio::task::spawn_blocking(move || open_folder(&path)).await {
+        Ok(Ok(())) => ok(json!({})),
+        Ok(Err(e)) => bad_request(format!("開けませんでした: {e}")),
+        Err(_) => err("開けませんでした", StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
@@ -708,12 +1159,44 @@ fn open_folder(path: &std::path::Path) -> Result<(), String> {
         c.arg(path);
         c
     };
-    cmd.stdin(std::process::Stdio::null())
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // ゾンビを残さないよう終了を待つ（最大10秒）。
+    // explorer.exe は成功でも非0で返ることがあるので、Windowsでは
+    // 終了コードを見ない。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(windows)]
+                {
+                    let _ = status;
+                    return Ok(());
+                }
+                #[cfg(not(windows))]
+                {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!("終了コード {}", status.code().unwrap_or(-1)))
+                    };
+                }
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("タイムアウトしました".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -763,7 +1246,8 @@ mod tests {
         // 状態が無いときは state: null
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/state").body(Body::empty()).unwrap())
+            .oneshot(Request::get("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -774,6 +1258,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::post("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"state":{"version":1,"queue":[]}}"#))
                     .unwrap(),
@@ -783,7 +1268,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/state").body(Body::empty()).unwrap())
+            .oneshot(Request::get("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(body_json(resp).await["state"]["version"], json!(1));
@@ -793,6 +1279,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::post("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654")
                     .header(header::ORIGIN, "https://evil.example.com")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"state":{}}"#))
@@ -808,6 +1295,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::get("/media/cache/song.m4a")
+                    .header(header::HOST, "127.0.0.1:17654")
                     .header(header::RANGE, "bytes=2-5")
                     .body(Body::empty())
                     .unwrap(),
@@ -827,6 +1315,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::get("/media/cache/..%2Fstate.json")
+                    .header(header::HOST, "127.0.0.1:17654")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -837,7 +1326,8 @@ mod tests {
         // キャッシュ集計と削除
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/cache").body(Body::empty()).unwrap())
+            .oneshot(Request::get("/api/cache")
+                    .header(header::HOST, "127.0.0.1:17654").body(Body::empty()).unwrap())
             .await
             .unwrap();
         let v = body_json(resp).await;
@@ -846,6 +1336,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::post("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:17654")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -863,6 +1354,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::post("/api/resolve")
+                    .header(header::HOST, "127.0.0.1:17654")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"query":""}"#))
                     .unwrap(),
@@ -871,6 +1363,110 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(resp).await["ok"], json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_host_check() {
+        assert!(is_local_host("127.0.0.1:17654"));
+        assert!(is_local_host("localhost"));
+        assert!(is_local_host("[::1]:17654"));
+        assert!(!is_local_host("evil.example.com"));
+        assert!(!is_local_host("127.0.0.1.evil.com"));
+        assert!(!is_local_host("user@127.0.0.1"));
+        assert!(is_local_origin("http://[::1]:17654"));
+        assert!(!is_local_origin("http://[::1].evil.com"));
+        assert!(!is_local_origin("null"));
+    }
+
+    #[test]
+    fn audio_sniffing() {
+        assert!(sniff_audio(b"ID3\x04\x00\x00\x00", "mp3"));
+        assert!(sniff_audio(b"fLaC\x00\x00", "flac"));
+        assert!(!sniff_audio(b"<html>hello", "mp3"));
+        assert!(!sniff_audio(b"ID3\x04", "flac"));
+    }
+
+    #[tokio::test]
+    async fn host_header_is_enforced_on_get_too() {
+        let (config, dir) = test_config();
+        let app = router(config);
+        // 悪意あるHost（DNSリバインディング想定）はGETでも403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/state")
+                    .header(header::HOST, "evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // Host無しも403
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/state").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // 外部OriginのGETも403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/search?q=test")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // 壊れたJSONは400（空オブジェクトに化けない）
+        let resp = app
+            .oneshot(
+                Request::post("/api/state")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{broken"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_state_saves_do_not_corrupt() {
+        let (config, dir) = test_config();
+        let app = router(config.clone());
+        let mut handles = Vec::new();
+        for i in 0..20 {
+            let app = app.clone();
+            handles.push(tokio::spawn(async move {
+                let resp = app
+                    .oneshot(
+                        Request::post("/api/state")
+                            .header(header::HOST, "127.0.0.1:17654")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(format!(
+                                r#"{{"state":{{"version":{i}}}}}"#
+                            )))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                resp.status()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), StatusCode::OK);
+        }
+        let text = std::fs::read_to_string(config.state_path()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert!(value["version"].as_u64().unwrap() < 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

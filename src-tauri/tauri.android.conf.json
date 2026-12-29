@@ -1,0 +1,15 @@
+{
+  "app": {
+    "windows": [
+      {
+        "height": 900,
+        "label": "main",
+        "minHeight": 640,
+        "minWidth": 420,
+        "title": "Music Player",
+        "visible": true,
+        "width": 1280
+      }
+    ]
+  }
+}

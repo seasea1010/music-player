@@ -20,6 +20,12 @@ Python版の `.venv` や設定ファイル類。
 
 ## 手順（Mac / Windows / Linux）
 
+**移行は Rust版の初回起動前に行うこと。** 初回起動すると空の
+`data/state.json` が作られ、移行スクリプトは「既存ファイル」として
+スキップしてしまう。既に起動してしまった場合は、Rust版を終了し、
+アプリデータフォルダ側の `data/state.json` を退避（リネーム）してから
+移行を実行する。
+
 1. Python版とRust版の両方を終了しておく（保存の競合を避けるため）。
 2. まずドライランで確認する。
 
@@ -34,7 +40,9 @@ Python版の `.venv` や設定ファイル類。
      Windows: `%APPDATA%\app.seasea.musicplayer`、
      Linux: `~/.local/share/app.seasea.musicplayer`）。
      別の場所にしたい場合は `--to <フォルダ>` を付ける
-     （Rust版は環境変数 `MUSIC_PLAYER_DIR` でデータ場所を変えられる）。
+     （ただし Tauri 版アプリは OS 標準のアプリデータフォルダを
+     使うため、`--to` で変えた場所はアプリからは読まれない。
+     通常は既定の移行先のまま使うこと）。
 3. 内容が問題なければ `--dry-run` を外して実行する。
 
    ```bash

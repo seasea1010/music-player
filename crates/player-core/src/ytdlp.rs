@@ -9,6 +9,7 @@ use crate::runner::{YtDlpOutput, YtDlpRequest};
 use crate::{AppConfig, Track};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -70,14 +71,17 @@ pub fn resolve_binary(
     PathBuf::from(exe_name) // PATHに任せる
 }
 
+/// cookies.txt はデータフォルダ（base_dir）直下のものだけ使う。
+/// カレントディレクトリ拾いは、起動場所次第で意図しない
+/// ログインCookieが付く事故になるので廃止した。
 fn cookie_file(config: &AppConfig) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(p) = std::env::var_os("COOKIES_FILE") {
-        candidates.push(PathBuf::from(p));
-    }
-    candidates.push(config.base_dir.join("cookies.txt"));
-    candidates.push(PathBuf::from("cookies.txt"));
-    candidates.into_iter().find(|p| p.is_file())
+    let path = config.base_dir.join("cookies.txt");
+    path.is_file().then_some(path)
+}
+
+/// cookies.txt が使われているかどうか（フロント表示用）。
+pub fn cookies_in_use(config: &AppConfig) -> bool {
+    cookie_file(config).is_some()
 }
 
 /// yt-dlp 共通引数（Python版 YDL_OPTS 相当）。
@@ -88,6 +92,9 @@ fn common_args(config: &AppConfig, player_clients: &str) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--quiet".into(),
         "--no-warnings".into(),
+        // ホーム／カレントの yt-dlp 設定ファイル（--exec 等を仕込める）を
+        // 読ませない。設定はここの引数だけが正。
+        "--ignore-config".into(),
         "--socket-timeout".into(),
         "15".into(),
         "--extractor-args".into(),
@@ -129,6 +136,31 @@ async fn run_runner(
     }
 }
 
+/// エラー文面からローカルパスを取り除いて短くする。
+/// フロントへそのまま返すので、フォルダ構成を漏らさない。
+fn sanitize_error(config: &AppConfig, text: &str) -> String {
+    let mut msg = text.to_string();
+    for path in [
+        config.base_dir.clone(),
+        config.cache_dir(),
+        config.library_dir(),
+        config.data_dir(),
+    ] {
+        let s = path.to_string_lossy();
+        if s.len() > 1 {
+            msg = msg.replace(s.as_ref(), "…");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = home.to_string_lossy();
+        if home.len() > 1 {
+            msg = msg.replace(home.as_ref(), "~");
+        }
+    }
+    let msg: String = msg.chars().take(300).collect();
+    msg.trim().to_string()
+}
+
 async fn run_ytdlp(
     config: &AppConfig,
     args: &[String],
@@ -138,6 +170,7 @@ async fn run_ytdlp(
     if !output.success() {
         let tail: Vec<&str> = output.stderr.lines().rev().take(3).collect();
         let msg = tail.into_iter().rev().collect::<Vec<_>>().join(" / ");
+        let msg = sanitize_error(config, &msg);
         return Err(if msg.is_empty() {
             format!("yt-dlpが失敗しました（終了コード {}）", output.exit_code)
         } else {
@@ -158,6 +191,14 @@ pub async fn ytdlp_version(config: &AppConfig) -> String {
 /// yt-dlp 本体を更新する。デスクトップは自己更新（-U）、
 /// Android は同梱 yt-dlp の差し替え（プラグイン側）。
 pub async fn ytdlp_update(config: &AppConfig) -> Result<String, String> {
+    // 更新同士の競合を防ぐ（実行中ダウンロードとの排他は routes 側で
+    // セマフォ全取得により担保する）
+    static UPDATE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _guard = UPDATE_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let runner = config.ytdlp_runner();
     let output = tokio::time::timeout(Duration::from_secs(300), runner.update())
         .await
@@ -167,33 +208,121 @@ pub async fn ytdlp_update(config: &AppConfig) -> Result<String, String> {
     } else {
         Err(format!(
             "更新に失敗しました: {}",
-            output.stderr.lines().last().unwrap_or("")
+            sanitize_error(config, output.stderr.lines().last().unwrap_or(""))
         ))
     }
 }
 
 // ===== URLまわり =====
 
-fn is_video_id(s: &str) -> bool {
+pub(crate) fn is_video_id(s: &str) -> bool {
     s.len() == 11
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn is_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
 /// URL文字列から動画ID（11文字）を抜く。
+/// 12文字以上続く場合は別物として拾わない（境界チェック）。
 pub fn extract_video_id(text: &str) -> Option<String> {
-    for marker in ["watch?v=", "youtu.be/", "shorts/", "live/", "embed/", "v="] {
+    for marker in [
+        "watch?v=",
+        "youtu.be/",
+        "shorts/",
+        "live/",
+        "embed/",
+        "&v=",
+        "?v=",
+    ] {
         let mut rest = text;
         while let Some(pos) = rest.find(marker) {
             let after = &rest[pos + marker.len()..];
             let id: String = after.chars().take(11).collect();
-            if is_video_id(&id) {
+            let next = after.chars().nth(11);
+            if is_video_id(&id) && !next.map(is_id_char).unwrap_or(false) {
                 return Some(id);
             }
             rest = &rest[pos + marker.len()..];
         }
     }
     None
+}
+
+/// ホストが内部アドレス（ループバック／プライベート／リンクローカル／
+/// .local 等）かどうか。SSRF対策の判定に使う。
+pub(crate) fn is_private_host(host: &str) -> bool {
+    let host = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+            }
+        };
+    }
+    // 0x7f000001 / 2130706433 のような数値表記も内部扱い
+    if lower.chars().all(|c| c.is_ascii_digit())
+        || lower.starts_with("0x")
+    {
+        return true;
+    }
+    false
+}
+
+/// yt-dlp に渡してよいクエリか検証する。
+/// URL形式なら YouTube 系ホストだけ許可し、それ以外は検索語として扱う。
+/// （yt-dlp の汎用抽出で内部URLを踏ませないため）
+pub(crate) fn validate_query(query: &str) -> Result<(), String> {
+    let q = query.trim();
+    if q.chars().count() > 500 {
+        return Err("入力が長すぎます".to_string());
+    }
+    if let Some(rest) = q
+        .strip_prefix("https://")
+        .or_else(|| q.strip_prefix("http://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let allowed = host == "youtube.com"
+            || host.ends_with(".youtube.com")
+            || host == "youtu.be"
+            || host == "youtube-nocookie.com"
+            || host.ends_with(".youtube-nocookie.com");
+        if !allowed {
+            return Err("YouTubeのURLか曲名を入力してね".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn is_youtube_url(query: &str) -> bool {
+    let q = query.trim();
+    (q.starts_with("https://") || q.starts_with("http://"))
+        && validate_query(q).is_ok()
 }
 
 /// 短縮URLやShorts・MusicのURLを通常のwatch URLに直す。
@@ -218,6 +347,8 @@ fn cache_index_path(config: &AppConfig) -> PathBuf {
 
 /// キャッシュ索引はメモリ保持し、変更時だけファイルへ書く。
 /// (パス, 内容) を保持し、別フォルダ（テスト等）では読み直す。
+/// 読み書きは全てこの Mutex の下で行い、load→modify→save の
+/// 競合で更新が消えないようにする。
 fn cache_index_store() -> &'static std::sync::Mutex<Option<(PathBuf, Value)>> {
     static STORE: std::sync::OnceLock<
         std::sync::Mutex<Option<(PathBuf, Value)>>,
@@ -225,46 +356,114 @@ fn cache_index_store() -> &'static std::sync::Mutex<Option<(PathBuf, Value)>> {
     STORE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn load_cache_index(config: &AppConfig) -> Value {
+/// 索引がメモリに載っていることを保証する（ロック保持中に呼ぶ）。
+fn ensure_index_loaded(
+    store: &mut Option<(PathBuf, Value)>,
+    config: &AppConfig,
+) {
     let path = cache_index_path(config);
-    let mut store = cache_index_store().lock().unwrap();
-    if let Some((stored_path, value)) = store.as_ref() {
+    if let Some((stored_path, _)) = store.as_ref() {
         if *stored_path == path {
-            return value.clone();
+            return;
         }
     }
-    let value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-    *store = Some((path, value.clone()));
-    value
+    let value = match std::fs::read_to_string(&path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            eprintln!("[キャッシュ] 索引が壊れているので作り直します: {e}");
+            json!({})
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => {
+            eprintln!("[キャッシュ] 索引を読めません: {e}");
+            json!({})
+        }
+    };
+    let value = if value.is_object() { value } else { json!({}) };
+    *store = Some((path, value));
 }
 
-fn save_cache_index(config: &AppConfig, index: &Value) {
+/// 索引を tmp → fsync → rename で原子的に書く（ロック保持中に呼ぶ）。
+fn write_index_locked(config: &AppConfig, index: &Value) {
     let path = cache_index_path(config);
-    {
-        let mut store = cache_index_store().lock().unwrap();
-        *store = Some((path.clone(), index.clone()));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(s) = serde_json::to_string(index) {
-        let _ = std::fs::write(path, s);
+    let Ok(text) = serde_json::to_string(index) else {
+        return;
+    };
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        eprintln!("[キャッシュ] 索引を書けません: {e}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
-pub fn clear_cache_index(config: &AppConfig) {
-    save_cache_index(config, &json!({}));
+pub async fn clear_cache_index(config: &AppConfig) {
+    let config = config.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut store = crate::lock(cache_index_store());
+        *store = Some((cache_index_path(&config), json!({})));
+        write_index_locked(&config, &json!({}));
+    })
+    .await;
+}
+
+/// 索引から1件だけ取り出す（全体コピーはしない）。
+fn index_entry(config: &AppConfig, video_id: &str) -> Option<Value> {
+    let mut store = crate::lock(cache_index_store());
+    ensure_index_loaded(&mut store, config);
+    store
+        .as_ref()
+        .and_then(|(_, index)| index.get(video_id).cloned())
+}
+
+/// ファイル名が単一要素（パス区切り無し）かどうか。
+fn is_basename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && std::path::Path::new(name)
+            .file_name()
+            .map(|n| n.to_string_lossy() == name)
+            .unwrap_or(false)
+}
+
+/// dir 配下の実ファイルか確認して実パスを返す。
+/// シンボリックリンクで外を指すものは拒否する。
+pub(crate) fn file_within(dir: &Path, name: &str) -> Option<PathBuf> {
+    if !is_basename(name) {
+        return None;
+    }
+    let path = dir.join(name);
+    let canonical_dir = dir.canonicalize().ok()?;
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(&canonical_dir) || !canonical.is_file() {
+        return None;
+    }
+    Some(canonical)
 }
 
 fn cached_track(config: &AppConfig, video_id: &str) -> Option<Track> {
-    if video_id.is_empty() {
+    if !is_video_id(video_id) {
         return None;
     }
-    let index = load_cache_index(config);
-    let entry = index.get(video_id)?;
+    let entry = index_entry(config, video_id)?;
     let file = entry.get("file")?.as_str()?;
-    let path = config.cache_dir().join(file);
-    if !path.is_file() || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
+    let path = file_within(&config.cache_dir(), file)?;
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
         return None;
     }
     let title = entry
@@ -275,7 +474,7 @@ fn cached_track(config: &AppConfig, video_id: &str) -> Option<Track> {
     Some(Track {
         id: video_id.to_string(),
         title,
-        duration: entry.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        duration: sane_duration(entry.get("duration").and_then(Value::as_f64)),
         artist: entry
             .get("artist")
             .and_then(Value::as_str)
@@ -287,13 +486,11 @@ fn cached_track(config: &AppConfig, video_id: &str) -> Option<Track> {
             .unwrap_or("")
             .to_string(),
         video_id: video_id.to_string(),
-        thumbnail: entry
-            .get("thumbnail")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        chapters: entry.get("chapters").cloned().unwrap_or_else(|| json!([])),
-        abr: entry.get("abr").and_then(Value::as_f64).unwrap_or(0.0),
+        thumbnail: sane_thumbnail(
+            entry.get("thumbnail").and_then(Value::as_str).unwrap_or(""),
+        ),
+        chapters: sane_chapters(entry.get("chapters")),
+        abr: sane_duration(entry.get("abr").and_then(Value::as_f64)),
         acodec: entry
             .get("acodec")
             .and_then(Value::as_str)
@@ -311,36 +508,109 @@ fn cached_track(config: &AppConfig, video_id: &str) -> Option<Track> {
     })
 }
 
-fn remember_track(config: &AppConfig, track: &Track) {
-    if track.video_id.is_empty() {
+/// 索引へ記録する。ロック下で load→modify→原子書き込みまで完結させる。
+/// ついでに実ファイルの無い古いエントリも掃除する（索引肥大対策）。
+async fn remember_track(config: &AppConfig, track: &Track) {
+    if !is_video_id(&track.video_id) || !is_basename(&track.file) {
         return;
     }
-    let mut index = load_cache_index(config);
-    if let Some(obj) = index.as_object_mut() {
-        obj.insert(
-            track.video_id.clone(),
-            json!({
-                "title": track.title,
-                "duration": track.duration,
-                "file": track.file,
-                "artist": track.artist,
-                "track": track.track,
-                "thumbnail": track.thumbnail,
-                "description": track.description,
-                "chapters": track.chapters,
-                "abr": track.abr,
-                "acodec": track.acodec,
-            }),
-        );
+    let config = config.clone();
+    let track = track.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut store = crate::lock(cache_index_store());
+        ensure_index_loaded(&mut store, &config);
+        let Some((_, index)) = store.as_mut() else {
+            return;
+        };
+        if let Some(obj) = index.as_object_mut() {
+            // 消えたファイルのエントリを掃除（毎回全件は重いので
+            // 件数が上限を超えたときだけ）
+            if obj.len() > crate::CACHE_MAX_FILES {
+                let cache_dir = config.cache_dir();
+                obj.retain(|_, entry| {
+                    entry
+                        .get("file")
+                        .and_then(Value::as_str)
+                        .map(|f| file_within(&cache_dir, f).is_some())
+                        .unwrap_or(false)
+                });
+            }
+            obj.insert(
+                track.video_id.clone(),
+                json!({
+                    "title": track.title,
+                    "duration": track.duration,
+                    "file": track.file,
+                    "artist": track.artist,
+                    "track": track.track,
+                    "thumbnail": track.thumbnail,
+                    // 概要欄は歌詞用に上限付きで保持（索引肥大防止）
+                    "description": track.description.chars().take(4000).collect::<String>(),
+                    "chapters": track.chapters,
+                    "abr": track.abr,
+                    "acodec": track.acodec,
+                }),
+            );
+        }
+        let snapshot = store
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| json!({}));
+        write_index_locked(&config, &snapshot);
+    })
+    .await;
+}
+
+/// NaN / 無限 / 負の長さを 0 に丸める。
+fn sane_duration(value: Option<f64>) -> f64 {
+    match value {
+        Some(v) if v.is_finite() && v > 0.0 => v.min(24.0 * 3600.0),
+        _ => 0.0,
     }
-    save_cache_index(config, &index);
+}
+
+/// サムネイルは https のものだけ通す。
+fn sane_thumbnail(url: &str) -> String {
+    if url.starts_with("https://") && url.chars().count() <= 2048 {
+        url.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn trunc(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+fn sane_chapters(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::Array(list)) => {
+            let cleaned: Vec<Value> = list
+                .iter()
+                .take(500)
+                .filter_map(|c| {
+                    let start = c.get("start_time").and_then(Value::as_f64)?;
+                    if !start.is_finite() || start < 0.0 {
+                        return None;
+                    }
+                    Some(json!({
+                        "start_time": start,
+                        "end_time": sane_duration(c.get("end_time").and_then(Value::as_f64)),
+                        "title": c.get("title").and_then(Value::as_str).unwrap_or(""),
+                    }))
+                })
+                .collect();
+            Value::Array(cleaned)
+        }
+        _ => json!([]),
+    }
 }
 
 // ===== 検索・プレイリスト（flat） =====
 
 fn entry_to_track(e: &Value) -> Option<Track> {
     let id = e.get("id")?.as_str()?;
-    if id.is_empty() {
+    if !is_video_id(id) {
         return None;
     }
     let thumbnail = e
@@ -353,13 +623,13 @@ fn entry_to_track(e: &Value) -> Option<Track> {
         .unwrap_or("");
     Some(Track::youtube_stub(
         id,
-        e.get("title").and_then(Value::as_str).unwrap_or("不明"),
-        e.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        &trunc(e.get("title").and_then(Value::as_str).unwrap_or("不明"), 1000),
+        sane_duration(e.get("duration").and_then(Value::as_f64)),
         e.get("uploader")
             .or_else(|| e.get("channel"))
             .and_then(Value::as_str)
             .unwrap_or(""),
-        thumbnail,
+        &sane_thumbnail(thumbnail),
     ))
 }
 
@@ -425,6 +695,11 @@ pub async fn search_tracks(
     query: &str,
     n: usize,
 ) -> Result<Vec<Track>, String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 200 {
+        return Err("検索語が不正です".to_string());
+    }
+    let n = n.clamp(1, 50);
     match flat_list(config, &format!("ytsearch{n}:{query}"), &[]).await {
         Ok((entries, _)) => {
             let tracks: Vec<Track> = entries.iter().filter_map(entry_to_track).collect();
@@ -444,6 +719,10 @@ pub async fn resolve_playlist(
     config: &AppConfig,
     query: &str,
 ) -> Result<(String, Vec<Track>), String> {
+    validate_query(query)?;
+    if !is_youtube_url(query) {
+        return Err("プレイリストのURLを入力してね".to_string());
+    }
     let (entries, title) = flat_list(config, query, &["--playlist-end", "200"]).await?;
     let mut tracks = Vec::new();
     for e in &entries {
@@ -482,7 +761,23 @@ pub async fn ensure_playable(config: &AppConfig, path: &Path) -> PathBuf {
     if out.is_file() && std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) > 0 {
         return out;
     }
-    let tmp = path.with_extension("hq.tmp.m4a");
+    // 変換の同時実行上限（アップロード連打でCPUを食い潰さない）
+    static CONVERT_SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let _permit = CONVERT_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .acquire()
+        .await
+        .expect("semaphore closed");
+    // 待っている間に別処理が変換を終えていたらそれを使う
+    if out.is_file() && std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) > 0 {
+        return out;
+    }
+    // 同じ曲の同時変換で tmp が衝突しないよう一意にする
+    let tmp = path.with_extension(format!(
+        "hq.tmp-{}.m4a",
+        uuid::Uuid::new_v4().simple()
+    ));
     let codec_args: Vec<Vec<&str>> = if lossless {
         vec![vec!["-c:a", "alac"]]
     } else {
@@ -494,6 +789,7 @@ pub async fn ensure_playable(config: &AppConfig, path: &Path) -> PathBuf {
     let runner = config.ytdlp_runner();
     for args in codec_args {
         let mut ffmpeg_args: Vec<String> = vec![
+            "-nostdin".into(),
             "-y".into(),
             "-i".into(),
             path.to_string_lossy().to_string(),
@@ -531,19 +827,19 @@ pub async fn ensure_playable(config: &AppConfig, path: &Path) -> PathBuf {
 }
 
 fn track_from_info(info: &Value, file_name: &str) -> Track {
-    let video_id = info.get("id").and_then(Value::as_str).unwrap_or("");
+    let raw_id = info.get("id").and_then(Value::as_str).unwrap_or("");
+    let video_id = if is_video_id(raw_id) { raw_id } else { "" };
     Track {
         id: if video_id.is_empty() {
             file_name.to_string()
         } else {
             video_id.to_string()
         },
-        title: info
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("不明")
-            .to_string(),
-        duration: info.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        title: trunc(
+            info.get("title").and_then(Value::as_str).unwrap_or("不明"),
+            1000,
+        ),
+        duration: sane_duration(info.get("duration").and_then(Value::as_f64)),
         artist: info
             .get("artist")
             .or_else(|| info.get("creator"))
@@ -558,13 +854,11 @@ fn track_from_info(info: &Value, file_name: &str) -> Track {
             .unwrap_or("")
             .to_string(),
         video_id: video_id.to_string(),
-        thumbnail: info
-            .get("thumbnail")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        chapters: info.get("chapters").cloned().unwrap_or_else(|| json!([])),
-        abr: info.get("abr").and_then(Value::as_f64).unwrap_or(0.0),
+        thumbnail: sane_thumbnail(
+            info.get("thumbnail").and_then(Value::as_str).unwrap_or(""),
+        ),
+        chapters: sane_chapters(info.get("chapters")),
+        abr: sane_duration(info.get("abr").and_then(Value::as_f64)),
         acodec: info
             .get("acodec")
             .and_then(Value::as_str)
@@ -586,7 +880,9 @@ fn track_from_info(info: &Value, file_name: &str) -> Track {
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_string(),
+            .chars()
+            .take(20000)
+            .collect(),
     }
 }
 
@@ -595,12 +891,22 @@ async fn download_with_ytdlp(config: &AppConfig, query: &str) -> Result<Track, S
     let mut args = common_args(config, "default,android,ios,tv");
     args.extend(
         [
-            // 音声トラックのあるフォーマットを優先（映像だけを掴まない）
+            // 音声トラックのあるフォーマットを優先（映像だけを掴まない）。
+            // 映像しか無い場合も低解像度に抑えて巨大ファイルを避ける
             "-f",
-            "bestaudio[acodec!=none]/bestaudio/best",
+            "bestaudio[acodec!=none]/bestaudio/best[height<=480]/best",
             "--no-playlist",
             "--default-search",
             "ytsearch",
+            // ライブ配信と極端に長い動画、巨大ファイルは掴まない
+            "--match-filter",
+            "!is_live & duration < 21600",
+            "--max-filesize",
+            "500M",
+            "--retries",
+            "2",
+            "--fragment-retries",
+            "2",
             "-o",
         ]
         .iter()
@@ -632,31 +938,64 @@ async fn download_with_ytdlp(config: &AppConfig, query: &str) -> Result<Track, S
         _ => info,
     };
 
+    // yt-dlp が返した filepath は信用せず、cache_dir 配下の
+    // 実ファイルであること（symlink で外を指していないこと）を確認する
+    let cache_dir = config.cache_dir();
     let downloaded = info
         .get("requested_downloads")
         .and_then(Value::as_array)
         .and_then(|d| d.first())
         .and_then(|d| d.get("filepath"))
         .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
+        .and_then(|p| {
+            let name = Path::new(p).file_name()?.to_string_lossy().to_string();
+            file_within(&cache_dir, &name)
+        })
         .or_else(|| {
             let id = info.get("id")?.as_str()?;
-            let ext = info.get("ext").and_then(Value::as_str).unwrap_or("");
-            let p = config.cache_dir().join(format!("{id}.{ext}"));
-            if p.is_file() {
-                return Some(p);
+            if !is_video_id(id) {
+                return None;
             }
-            // 拡張子がずれた場合に備えて id.* を探す
-            std::fs::read_dir(config.cache_dir()).ok()?.flatten().find_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                (name.starts_with(&format!("{id}."))
-                    && !name.ends_with(".part")
-                    && !name.ends_with(".json"))
-                .then(|| e.path())
-            })
+            let ext = info.get("ext").and_then(Value::as_str).unwrap_or("");
+            if ext.chars().all(|c| c.is_ascii_alphanumeric()) && !ext.is_empty() {
+                if let Some(p) = file_within(&cache_dir, &format!("{id}.{ext}")) {
+                    return Some(p);
+                }
+            }
+            // 拡張子がずれた場合に備えて id.* の音声ファイルを探す（新しい順）
+            let mut candidates: Vec<(std::time::SystemTime, PathBuf)> =
+                std::fs::read_dir(&cache_dir)
+                    .ok()?
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if !name.starts_with(&format!("{id}.")) {
+                            return None;
+                        }
+                        let ext = Path::new(&name)
+                            .extension()
+                            .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if !is_audio_ext(&ext) {
+                            return None;
+                        }
+                        let path = file_within(&cache_dir, &name)?;
+                        let modified = e
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        Some((modified, path))
+                    })
+                    .collect();
+            candidates.sort_by_key(|(t, _)| *t);
+            candidates.pop().map(|(_, p)| p)
         })
         .ok_or_else(|| "ダウンロードしたファイルが見つかりません".to_string())?;
+    let size = std::fs::metadata(&downloaded).map(|m| m.len()).unwrap_or(0);
+    if size == 0 || size > 1024 * 1024 * 1024 {
+        let _ = std::fs::remove_file(&downloaded);
+        return Err("ダウンロードしたファイルのサイズが不正です".to_string());
+    }
 
     let playable = ensure_playable(config, &downloaded).await;
     let file_name = playable
@@ -664,7 +1003,10 @@ async fn download_with_ytdlp(config: &AppConfig, query: &str) -> Result<Track, S
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     let track = track_from_info(&info, &file_name);
-    remember_track(config, &track);
+    remember_track(config, &track).await;
+    // 容量・件数上限を超えていたら古いものから削る（定期pruneと併用）
+    let dir = config.cache_dir();
+    let _ = tokio::task::spawn_blocking(move || crate::prune_cache(&dir)).await;
     Ok(track)
 }
 
@@ -675,6 +1017,7 @@ pub async fn resolve_one(
     http: &reqwest::Client,
     query: &str,
 ) -> Result<Track, String> {
+    validate_query(query)?;
     let mut query = normalize_query(query);
     if let Some(id) = extract_video_id(&query) {
         if let Some(cached) = cached_track(config, &id) {
@@ -694,15 +1037,68 @@ pub async fn resolve_one(
     match download_with_ytdlp(config, &query).await {
         Ok(track) => Ok(track),
         Err(e) => {
-            eprintln!("[extract] yt-dlp失敗、Invidious経由を試します: {e}");
-            invidious_download(config, http, &query).await
+            // Invidious予備経路はYouTube URLか検索語のときだけ。
+            // 任意URLを検索語として第三者へ流さない。
+            if is_youtube_url(&query) || !query.starts_with("http") {
+                eprintln!("[extract] yt-dlp失敗、Invidious経由を試します: {e}");
+                invidious_download(config, http, &query).await
+            } else {
+                Err(e)
+            }
         }
     }
 }
 
 // ===== Invidious予備経路 =====
 
+/// インスタンス一覧は1時間キャッシュする（毎回取りに行かない）。
+fn instances_cache(
+) -> &'static std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// インスタンスURLとして安全か（https・内部アドレスでない）。
+fn valid_instance_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    !host.is_empty() && !is_private_host(host)
+}
+
+/// レスポンス本文を上限付きで読む（巨大JSON・gzip爆弾対策）。
+pub(crate) async fn read_body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > cap as u64 {
+            return Err("レスポンスが大きすぎます".to_string());
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > cap {
+            return Err("レスポンスが大きすぎます".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn invidious_instances(http: &reqwest::Client) -> Vec<String> {
+    if let Some((at, list)) = crate::lock(instances_cache()).as_ref() {
+        if at.elapsed() < Duration::from_secs(3600) {
+            return list.clone();
+        }
+    }
     let mut instances = vec!["https://yt.chocolatemoo53.com".to_string()];
     if let Ok(resp) = http
         .get("https://api.invidious.io/instances.json")
@@ -710,16 +1106,23 @@ async fn invidious_instances(http: &reqwest::Client) -> Vec<String> {
         .send()
         .await
     {
-        if let Ok(data) = resp.json::<Value>().await {
-            if let Some(list) = data.as_array() {
-                for item in list {
-                    if let Some(info) = item.get(1) {
-                        if info.get("type").and_then(Value::as_str) == Some("https")
-                            && info.get("api").and_then(Value::as_bool) == Some(true)
-                        {
-                            if let Some(uri) = info.get("uri").and_then(Value::as_str) {
-                                if !instances.iter().any(|i| i == uri) {
-                                    instances.push(uri.to_string());
+        if let Ok(body) = read_body_capped(resp, 2 * 1024 * 1024).await {
+            if let Ok(data) = serde_json::from_slice::<Value>(&body) {
+                if let Some(list) = data.as_array() {
+                    for item in list {
+                        if let Some(info) = item.get(1) {
+                            if info.get("type").and_then(Value::as_str) == Some("https")
+                                && info.get("api").and_then(Value::as_bool) == Some(true)
+                            {
+                                if let Some(uri) =
+                                    info.get("uri").and_then(Value::as_str)
+                                {
+                                    let uri = uri.trim_end_matches('/').to_string();
+                                    if valid_instance_uri(&uri)
+                                        && !instances.iter().any(|i| i == &uri)
+                                    {
+                                        instances.push(uri);
+                                    }
                                 }
                             }
                         }
@@ -728,6 +1131,9 @@ async fn invidious_instances(http: &reqwest::Client) -> Vec<String> {
             }
         }
     }
+    instances.truncate(12);
+    *crate::lock(instances_cache()) =
+        Some((std::time::Instant::now(), instances.clone()));
     instances
 }
 
@@ -735,18 +1141,30 @@ async fn invidious_get_json(
     http: &reqwest::Client,
     path: &str,
 ) -> Result<(String, Value), String> {
+    // 全体デッドライン45秒。インスタンス総当たりで分単位待たない。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let mut last_error = String::new();
     for base in invidious_instances(http).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout = remaining.min(Duration::from_secs(10));
         match http
             .get(format!("{base}{path}"))
-            .timeout(Duration::from_secs(15))
+            .timeout(timeout)
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                Ok(data) => return Ok((base, data)),
-                Err(e) => last_error = e.to_string(),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match read_body_capped(resp, 5 * 1024 * 1024).await {
+                    Ok(body) => match serde_json::from_slice::<Value>(&body) {
+                        Ok(data) => return Ok((base, data)),
+                        Err(e) => last_error = e.to_string(),
+                    },
+                    Err(e) => last_error = e,
+                }
+            }
             Ok(resp) => last_error = format!("HTTP {}", resp.status()),
             Err(e) => last_error = e.to_string(),
         }
@@ -782,10 +1200,16 @@ async fn invidious_search(
         for e in list {
             if e.get("type").and_then(Value::as_str) == Some("video") {
                 if let Some(id) = e.get("videoId").and_then(Value::as_str) {
+                    // 第三者サーバーの返すIDは検証してから使う
+                    if !is_video_id(id) {
+                        continue;
+                    }
                     out.push(Track::youtube_stub(
                         id,
-                        e.get("title").and_then(Value::as_str).unwrap_or("不明"),
-                        e.get("lengthSeconds").and_then(Value::as_f64).unwrap_or(0.0),
+                        &trunc(e.get("title").and_then(Value::as_str).unwrap_or("不明"), 1000),
+                        sane_duration(
+                            e.get("lengthSeconds").and_then(Value::as_f64),
+                        ),
                         e.get("author").and_then(Value::as_str).unwrap_or(""),
                         "",
                     ));
@@ -803,6 +1227,8 @@ async fn invidious_search(
     }
 }
 
+const MAX_DOWNLOAD_BYTES: u64 = 500 * 1024 * 1024;
+
 async fn invidious_download(
     config: &AppConfig,
     http: &reqwest::Client,
@@ -815,68 +1241,77 @@ async fn invidious_download(
             results[0].video_id.clone()
         }
     };
+    if !is_video_id(&video_id) {
+        return Err("動画IDが不正です".to_string());
+    }
     if let Some(cached) = cached_track(config, &video_id) {
         return Ok(cached);
     }
     let (base, info) =
         invidious_get_json(http, &format!("/api/v1/videos/{video_id}")).await?;
+    // 返ってきた動画が要求と一致するか確認
+    if let Some(returned) = info.get("videoId").and_then(Value::as_str) {
+        if returned != video_id {
+            return Err("Invidiousの応答が要求と一致しません".to_string());
+        }
+    }
     let title = info
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("不明")
         .to_string();
-    let duration = info
-        .get("lengthSeconds")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let duration = sane_duration(info.get("lengthSeconds").and_then(Value::as_f64));
+    if duration >= 21600.0 {
+        return Err("長すぎる動画は取得しません".to_string());
+    }
+    if info.get("liveNow").and_then(Value::as_bool) == Some(true) {
+        return Err("ライブ配信は取得しません".to_string());
+    }
     let author = info
         .get("author")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let thumbnail = info
-        .get("videoThumbnails")
-        .and_then(Value::as_array)
-        .and_then(|t| t.last())
-        .and_then(|t| t.get("url"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let thumbnail = sane_thumbnail(
+        info.get("videoThumbnails")
+            .and_then(Value::as_array)
+            .and_then(|t| t.last())
+            .and_then(|t| t.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
 
     for (itag, ext) in [(251, "webm"), (140, "m4a")] {
-        let path = config.cache_dir().join(format!("{video_id}.{ext}"));
-        if path.is_file() && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
-            let playable = ensure_playable(config, &path).await;
-            let track = Track {
-                file: playable
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                ..Track::youtube_stub(&video_id, &title, duration, &author, &thumbnail)
-            };
-            remember_track(config, &track);
-            return Ok(track);
+        let file_name = format!("{video_id}.{ext}");
+        let path = config.cache_dir().join(&file_name);
+        // 既存ファイルは索引に載っている場合だけ完了とみなす。
+        // 索引に無いものは途中ファイルの可能性があるので消して取り直す。
+        if path.is_file() {
+            let indexed = index_entry(config, &video_id)
+                .and_then(|e| {
+                    e.get("file")
+                        .and_then(Value::as_str)
+                        .map(|f| f == file_name)
+                })
+                .unwrap_or(false);
+            if indexed
+                && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0
+            {
+                let playable = ensure_playable(config, &path).await;
+                let track = Track {
+                    file: playable
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    ..Track::youtube_stub(&video_id, &title, duration, &author, &thumbnail)
+                };
+                remember_track(config, &track).await;
+                return Ok(track);
+            }
+            let _ = std::fs::remove_file(&path);
         }
         let url = format!("{base}/latest_version?id={video_id}&itag={itag}&local=true");
-        let downloaded = async {
-            let resp = http
-                .get(&url)
-                .timeout(Duration::from_secs(120))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status()));
-            }
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-            if bytes.is_empty() {
-                return Err("空のファイルでした".to_string());
-            }
-            tokio::fs::write(&path, &bytes)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await;
+        let downloaded = download_streaming(http, &url, &path).await;
         match downloaded {
             Ok(()) => {
                 let playable = ensure_playable(config, &path).await;
@@ -887,7 +1322,12 @@ async fn invidious_download(
                         .unwrap_or_default(),
                     ..Track::youtube_stub(&video_id, &title, duration, &author, &thumbnail)
                 };
-                remember_track(config, &track);
+                remember_track(config, &track).await;
+                let dir = config.cache_dir();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::prune_cache(&dir)
+                })
+                .await;
                 return Ok(track);
             }
             Err(e) => {
@@ -897,6 +1337,78 @@ async fn invidious_download(
         }
     }
     Err("Invidious経由のダウンロードに失敗しました".to_string())
+}
+
+/// ストリーミングでダウンロードし、tmp → fsync → rename で確定する。
+/// サイズ上限と Content-Type（音声／映像系のみ）を確認する。
+async fn download_streaming(
+    http: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut resp = http
+        .get(url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    if let Some(content_type) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct = content_type.to_ascii_lowercase();
+        let ok = ct.starts_with("audio/")
+            || ct.starts_with("video/")
+            || ct.starts_with("application/octet-stream");
+        if !ok {
+            return Err(format!("音声ではない応答です（{ct}）"));
+        }
+    }
+    if let Some(len) = resp.content_length() {
+        if len == 0 || len > MAX_DOWNLOAD_BYTES {
+            return Err("ファイルサイズが不正です".to_string());
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let tmp = dest.with_extension(format!(
+        "part-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = async {
+        let mut file = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut total: u64 = 0;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            total += chunk.len() as u64;
+            if total > MAX_DOWNLOAD_BYTES {
+                return Err("ファイルが大きすぎます".to_string());
+            }
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        }
+        if total == 0 {
+            return Err("空のファイルでした".to_string());
+        }
+        file.sync_all().await.map_err(|e| e.to_string())?;
+        drop(file);
+        tokio::fs::rename(&tmp, dest)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1109,6 +1621,65 @@ printf '{"id":"dQw4w9WgXcQ","title":"Test Song","duration":213,"uploader":"Teste
             .unwrap_err();
         assert!(err.contains("タイムアウト"), "{err}");
         assert_eq!(cancelled.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_id_boundary_and_query_validation() {
+        // 12文字続くものは別IDとして拾わない
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQX"),
+            None
+        );
+        assert_eq!(extract_video_id("検索語 v=dQw4w9WgXcQ"), None);
+        assert!(validate_query("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_ok());
+        assert!(validate_query("夜に駆ける").is_ok());
+        assert!(validate_query("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_query("https://evil.example.com/x").is_err());
+        assert!(is_private_host("127.0.0.1"));
+        assert!(is_private_host("192.168.1.1"));
+        assert!(is_private_host("::1"));
+        assert!(is_private_host("foo.local"));
+        assert!(!is_private_host("example.com"));
+        assert!(valid_instance_uri("https://inv.example.com"));
+        assert!(!valid_instance_uri("http://inv.example.com"));
+        assert!(!valid_instance_uri("https://127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_remember_track_keeps_all_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "player-core-index-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let config = AppConfig::new(&dir);
+        config.ensure_dirs().unwrap();
+        let mut handles = Vec::new();
+        for i in 0..20u32 {
+            let config = config.clone();
+            handles.push(tokio::spawn(async move {
+                let id = format!("vid{i:08}");
+                let file = format!("{id}.m4a");
+                std::fs::write(config.cache_dir().join(&file), b"audio").unwrap();
+                let track = Track {
+                    file,
+                    ..Track::youtube_stub(&id, "Song", 100.0, "Artist", "")
+                };
+                remember_track(&config, &track).await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        for i in 0..20u32 {
+            let id = format!("vid{i:08}");
+            assert!(cached_track(&config, &id).is_some(), "{id}");
+        }
+        // 索引ファイルも壊れていない
+        let text =
+            std::fs::read_to_string(config.cache_dir().join("index.json")).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

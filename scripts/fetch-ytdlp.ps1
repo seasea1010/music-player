@@ -40,6 +40,18 @@ $ErrorActionPreference = "Stop"
 # Older Windows PowerShell defaults can break TLS to GitHub; force TLS 1.2+.
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+# Missing values (e.g. "-Version" with nothing after it) are rejected by
+# PowerShell parameter binding itself; empty strings are checked here so
+# they cannot turn into a bogus download URL or a silent host fallback.
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    throw "-Version must not be empty"
+}
+foreach ($t in $Target) {
+    if ([string]::IsNullOrWhiteSpace($t)) {
+        throw "-Target must not be empty"
+    }
+}
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $OutDir) {
     $OutDir = Join-Path (Split-Path -Parent $scriptDir) "src-tauri\binaries"

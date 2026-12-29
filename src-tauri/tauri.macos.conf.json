@@ -1,6 +1,6 @@
 {
   "bundle": {
-    "externalBin": ["binaries/yt-dlp"],
+    "externalBin": ["binaries/yt-dlp", "binaries/ffmpeg"],
     "macOS": {
       "minimumSystemVersion": "10.15"
     }

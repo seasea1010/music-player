@@ -1,6 +1,10 @@
 /src-tauri/target/
 /src-tauri/gen/
+# sidecar 実体は scripts/fetch-*.sh / .ps1 で取得するのでコミットしない
 /src-tauri/binaries/yt-dlp-*
+/src-tauri/binaries/ffmpeg-*
+/src-tauri/binaries/*.sha256
 !/src-tauri/binaries/.gitkeep
 /plugins/tauri-plugin-ytdlp/target/
-Cargo.lock
+# Cargo.lock は再現性のためコミット対象（src-tauri/Cargo.lock など）。
+# 一律無視はしない。

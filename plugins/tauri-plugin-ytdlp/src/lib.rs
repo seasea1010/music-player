@@ -4,6 +4,10 @@
 //! youtubedl-android（yt-dlp + Python 同梱）+ ffmpeg を呼ぶ。
 //! デスクトップでは sidecar バイナリを使うため、このプラグインは
 //! スタブ（呼ぶとエラー）としてだけコンパイルされる。
+//!
+//! WebView の JS からは呼べない。`#[tauri::command]` は置かず、
+//! build.rs の COMMANDS と permissions も空にしてある。
+//! 入口は Rust 内部の [`YtDlp`] ハンドルだけ。
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -17,7 +21,8 @@ use tauri::plugin::PluginHandle;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunArgs {
-    /// yt-dlp の argv そのまま（最後の引数が URL の想定）。
+    /// yt-dlp の argv そのまま。位置引数は URL でも
+    /// `ytsearch12:...` のような検索ターゲットでもよい。
     pub args: Vec<String>,
     /// キャンセル用 ID。空文字なら Kotlin 側で採番する。
     pub process_id: String,
@@ -26,7 +31,8 @@ pub struct RunArgs {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateArgs {
-    /// "stable" か "nightly"
+    /// 更新チャンネル。Kotlin 側で stable 固定に丸められる
+    /// （"nightly" を渡しても stable になる）。
     pub channel: String,
 }
 
@@ -50,7 +56,7 @@ pub struct YtDlp<R: Runtime> {
     #[cfg(target_os = "android")]
     handle: PluginHandle<R>,
     #[cfg(not(target_os = "android"))]
-    _marker: std::marker::PhantomData<R>,
+    _marker: std::marker::PhantomData<fn() -> R>,
 }
 
 impl<R: Runtime> YtDlp<R> {
@@ -74,7 +80,8 @@ impl<R: Runtime> YtDlp<R> {
         }
     }
 
-    /// 同梱 yt-dlp 本体を更新する（Android のみ）。
+    /// 同梱 yt-dlp 本体を stable チャンネルで更新する（Android のみ）。
+    /// `channel` に "nightly" を渡しても stable に丸められる。
     pub fn update(&self, channel: String) -> Result<RunResponse, String> {
         #[cfg(target_os = "android")]
         {
@@ -134,51 +141,15 @@ impl<R: Runtime, T: Manager<R>> YtDlpExt<R> for T {
     }
 }
 
-#[tauri::command]
-async fn run<R: Runtime>(
-    app: tauri::AppHandle<R>,
-    args: Vec<String>,
-    process_id: String,
-) -> Result<RunResponse, String> {
-    let handle = app.ytdlp().clone();
-    tauri::async_runtime::spawn_blocking(move || handle.run(args, process_id))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn update<R: Runtime>(
-    app: tauri::AppHandle<R>,
-    channel: String,
-) -> Result<RunResponse, String> {
-    let handle = app.ytdlp().clone();
-    tauri::async_runtime::spawn_blocking(move || handle.update(channel))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn cancel<R: Runtime>(app: tauri::AppHandle<R>, process_id: String) -> Result<(), String> {
-    app.ytdlp().cancel(process_id)
-}
-
-#[tauri::command]
-async fn version<R: Runtime>(app: tauri::AppHandle<R>) -> Result<RunResponse, String> {
-    let handle = app.ytdlp().clone();
-    tauri::async_runtime::spawn_blocking(move || handle.version())
-        .await
-        .map_err(|e| e.to_string())?
-}
-
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    // invoke_handler は付けない。Builder の既定ハンドラは常に
+    // 「未処理」を返すので、JS から plugin:ytdlp|run 等を呼んでも
+    // 実行されない（ACL 側でもコマンドが定義されていない）。
+    // Kotlin の @Command は run_mobile_plugin 経由でのみ届く。
     Builder::new("ytdlp")
-        .invoke_handler(tauri::generate_handler![run, update, cancel, version])
         .setup(|app, api| {
             #[cfg(target_os = "android")]
-            let handle = api.register_android_plugin(
-                "app.seasea.musicplayer.ytdlp",
-                "YtDlpPlugin",
-            )?;
+            let handle = api.register_android_plugin("app.seasea.musicplayer.ytdlp", "YtDlpPlugin")?;
             #[cfg(not(target_os = "android"))]
             let _ = &api;
 

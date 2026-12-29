@@ -13,7 +13,7 @@ Android は youtubedl-android（yt-dlp + Python + ffmpeg 同梱ライブラリ�
 |---|---|---|
 | yt-dlp（Win/Mac sidecar） | **2026.12.12**（stable） | 2026-12-13 公開の最新 stable。stable は概ね月次、nightly は変更のあった日に出る。YouTube 抽出まわりの修正（player JS / EJS）が入った 2026.12.06 の直後のメンテナンス版 |
 | youtubedl-android | **0.18.1** | Maven Central の最新（2025-11-16 公開）。公式 README の導入例も 0.18.1。同梱 yt-dlp は 2025.11.12、QuickJS 同梱 |
-| Android 内 yt-dlp 更新チャンネル | **STABLE**（既定） | アプリ内更新で最新 stable（確認時点で 2026.12.12）まで上げられることが実例で確認されている。壊れたら NIGHTLY に切り替える運用 |
+| Android 内 yt-dlp 更新チャンネル | **STABLE 固定** | アプリ内更新で最新 stable（確認時点で 2026.12.12）まで上げられることが実例で確認されている。nightly は使わない（プラグイン側で stable に丸める） |
 
 - yt-dlp リリース: https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23
   （2026.12.12 が最新であることはリリース一覧で確認。stable/nightly/master の
@@ -48,7 +48,7 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-ytdlp.ps1 -AllDesktop
 配置先は `src-tauri/binaries/`、ファイル名は Tauri の externalBin 規則どおり
 `yt-dlp-<target-triple>[.exe]`（`.exe` は triple の後ろ）。
 `tauri.windows.conf.json` / `tauri.macos.conf.json` の
-`"externalBin": ["binaries/yt-dlp"]` はそのままでよい。
+`"externalBin": ["binaries/yt-dlp", "binaries/ffmpeg"]` はそのままでよい。
 
 | triple | 公式アセット | 配置名 | 備考 |
 |---|---|---|---|
@@ -86,6 +86,28 @@ sidecar の自己更新（`yt-dlp -U`）は**使わない**。
   「アプリデータフォルダへ yt-dlp をダウンロードしてそちらを優先実行する」
   方式を足す余地はある（その場合も SHA2-256SUMS 照合を必須にする）。
   現時点では未実装で、まずはアプリ更新で追従する。
+
+## Windows / Mac: ffmpeg sidecar 取得
+
+Mac の WKWebView で鳴らない Opus 等を AAC へ変換するため、ffmpeg も
+sidecar 同梱する（PATH 頼みにしない）。取得は
+`scripts/fetch-ffmpeg.sh` / `scripts/fetch-ffmpeg.ps1` で、
+バージョンと SHA256 をスクリプト内にピン留めして検証する。
+
+| triple | 取得元 | 備考 |
+|---|---|---|
+| `x86_64-pc-windows-msvc` | yt-dlp/FFmpeg-Builds `autobuild-2026-12-27-19-04` の win64-gpl zip | GPL 静的ビルド。zip 内 `bin/ffmpeg.exe` のみ取り出す |
+| `aarch64-pc-windows-msvc` | 同 winarm64-gpl zip | 同上 |
+| `aarch64-apple-darwin` | Martin Riedl 静的ビルド 9.0.2 (arm64) | zip 内 `ffmpeg` のみ |
+| `x86_64-apple-darwin` | Martin Riedl 静的ビルド 9.0.2 (amd64) | 同上 |
+| `x86_64-unknown-linux-gnu` | yt-dlp/FFmpeg-Builds linux64-gpl tar.xz | 開発・検証用 |
+
+- どちらも GPL 系。公開配布時はソース公開等の条件確認が必須。
+- Windows 版 zip は約200MBあるが、同梱するのは `ffmpeg.exe` 1本だけ。
+- Mac 版で `aac_at`（AudioToolbox）が使えるかは未確認。
+  使えない場合は player-core が通常の `aac` エンコーダへ自動で落ちる。
+- 上げるときはスクリプト内の URL と SHA256 をセットで更新し、
+  変換（Opus→AAC、FLAC→ALAC）を実機確認してから配布する。
 
 ## Android: youtubedl-android
 
@@ -156,7 +178,7 @@ val response = YoutubeDL.getInstance().execute(request, processId) { progress, e
 
 ```kotlin
 YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
-// 緊急時は UpdateChannel.NIGHTLY
+// チャンネルは stable 固定（nightly は使わない）
 ```
 
 運用方針:
@@ -167,8 +189,8 @@ YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
    更新失敗は致命的にしない。
 2. 設定画面の「yt-dlpを更新」ボタンから手動更新もできるようにする
    （プラグインの `update` コマンド実装済み。既定 STABLE）。
-3. YouTube 側の変更で STABLE でも壊れたら NIGHTLY を試す。
-   NIGHTLY は変更のあった日に出る開発版なので、常用ではなく緊急用。
+3. チャンネルは STABLE 固定。NIGHTLY は使わない
+   （検証なしの実行コード差し替えを避けるため）。
 4. Python / ffmpeg / QuickJS 自体はライブラリ更新（= アプリ更新）でしか
    上がらない。youtubedl-android の新版が出たら依存バージョンを上げて
    実機確認する。

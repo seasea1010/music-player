@@ -15,55 +15,118 @@
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use axum::{response::Html, routing::get, Router};
+use axum::{http::header, response::Html, routing::get, Router};
 use player_core::AppConfig;
 use tauri::{Manager, WebviewUrl};
 
 /// frontend/index.html をそのまま埋め込む（UI 無変更）。
 const INDEX_HTML: &str = include_str!("../../frontend/index.html");
 
+/// UI ページの Content-Security-Policy。
+///
+/// tauri.conf.json の `app.security.csp` と同じ内容にしておくこと。
+/// あちらは Tauri が自前で配信するページ（navigate 前の初期表示）にしか
+/// 効かず、127.0.0.1 の axum から配信する本番ページには届かないため、
+/// `/` の応答ヘッダでも同じポリシーを付ける（こちらが本命）。
+///
+/// 中身の根拠（frontend/index.html を確認済み）:
+/// - インライン script / style / style 属性 / onerror 属性があるので
+///   script-src・style-src に 'unsafe-inline' が要る
+/// - サムネイルは https の外部画像と data: のプレースホルダ画像
+/// - 音声は同一オリジンの /media、fetch も同一オリジンの /api のみ
+///   （blob: はプレイリスト書き出しのダウンロード用だけで、
+///   media / img には使われていない）
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+    script-src 'self' 'unsafe-inline'; \
+    style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: https:; \
+    media-src 'self'; \
+    connect-src 'self'; \
+    font-src 'self' data:; \
+    worker-src 'none'; \
+    frame-src 'none'; \
+    object-src 'none'; \
+    base-uri 'none'; \
+    form-action 'self'; \
+    frame-ancestors 'none'";
+
 /// localStorage の origin を安定させるため固定ポートを優先し、
 /// 埋まっていたら空きポートにフォールバックする。
 const PREFERRED_PORT: u16 = 17654;
 
 /// sidecar バイナリの場所を探す。
+///
+/// デバッグビルド:
 /// 1. 環境変数（開発用）
-/// 2. リソースフォルダの binaries/<name>(.exe)（externalBin の配置先）
-/// 3. 実行ファイルと同じフォルダ
-/// 4. PATH 上の名前そのまま
+/// 2. 同梱候補（下記）
+/// 3. PATH 上の名前そのまま
+///
+/// リリースビルド: 同梱候補だけを見る。環境変数と PATH への
+/// フォールバックは無効（任意の実行ファイルを掴ませないため）。
+/// 同梱が見つからなければ、存在しない同梱パスをそのまま返す。
+/// `None` にすると player-core 側が環境変数→実行ファイル周辺→
+/// データフォルダ→PATH の順で探し直してしまうので、ここで
+/// `Some(存在しないパス)` を渡して探索を止め、実行時のエラー文面に
+/// そのパスが出る形にする。
+///
+/// 同梱候補（externalBin の配置先は実行ファイルと同じフォルダ。
+/// リソースフォルダ側も念のため見る）:
+/// - リソースフォルダの binaries/<name>(.exe)
+/// - リソースフォルダ直下
+/// - 実行ファイルと同じフォルダ
 #[cfg(not(target_os = "android"))]
 fn find_sidecar(app: &tauri::AppHandle, env_key: &str, name: &str) -> PathBuf {
+    #[cfg(debug_assertions)]
     if let Ok(path) = std::env::var(env_key) {
         if !path.is_empty() {
             return PathBuf::from(path);
         }
     }
+    #[cfg(not(debug_assertions))]
+    let _ = env_key;
+
     let file_name = if cfg!(windows) {
         format!("{name}.exe")
     } else {
         name.to_string()
     };
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        for candidate in [
-            resource_dir.join("binaries").join(&file_name),
-            resource_dir.join(&file_name),
-        ] {
-            if candidate.exists() {
-                return candidate;
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(&file_name);
-            if candidate.exists() {
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from(file_name)
-}
 
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join("binaries").join(&file_name));
+        candidates.push(resource_dir.join(&file_name));
+    }
+    let exe_dir_candidate = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&file_name)));
+    if let Some(candidate) = &exe_dir_candidate {
+        candidates.push(candidate.clone());
+    }
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        PathBuf::from(file_name)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        // externalBin の正規の配置先（実行ファイルの隣）を「あるべき場所」
+        // として返す。取れなければ候補の先頭、それも無ければ名前だけ。
+        let expected = exe_dir_candidate
+            .or_else(|| candidates.into_iter().next())
+            .unwrap_or_else(|| PathBuf::from(&file_name));
+        eprintln!(
+            "同梱の {name} が見つかりません: {} \
+             （リリースビルドでは環境変数 {env_key} と PATH にはフォールバックしません）",
+            expected.display()
+        );
+        expected
+    }
+}
 
 /// Android 用 yt-dlp 実行口。tauri-plugin-ytdlp のハンドルを包んで
 /// player-core の `YtDlpRunner` として注入する。
@@ -144,18 +207,34 @@ fn start_server(config: AppConfig) -> Result<u16, String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
 
+    // ランタイム生成と tokio 用変換はスレッドに入る前に済ませる。
+    // スレッド内で expect すると、窓だけ開いてサーバーが死んでいる
+    // 状態を setup 側で検知できないため。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio ランタイムを作れません: {e}"))?;
+    // from_std はリアクタ登録のためランタイム文脈が要るので enter してから変換する
+    let listener = {
+        let _guard = runtime.enter();
+        tokio::net::TcpListener::from_std(listener)
+            .map_err(|e| format!("TcpListener を tokio 用に変換できません: {e}"))?
+    };
+
     std::thread::Builder::new()
         .name("music-player-server".to_string())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("tokio ランタイムを作れません");
             runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("TcpListener を tokio 用に変換できません");
                 let router = Router::new()
-                    .route("/", get(|| async { Html(INDEX_HTML) }))
+                    .route(
+                        "/",
+                        get(|| async {
+                            (
+                                [(header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY)],
+                                Html(INDEX_HTML),
+                            )
+                        }),
+                    )
                     .merge(player_core::router(config));
                 if let Err(e) = axum::serve(listener, router).await {
                     eprintln!("ローカルサーバーが終了しました: {e}");
@@ -187,6 +266,14 @@ pub fn run() {
             let mut config = AppConfig::new(data_dir);
             #[cfg(not(target_os = "android"))]
             {
+                // リリースでは環境変数での差し替えを無効化する。
+                // player-core 側の解決は設定パスより環境変数を先に見るため、
+                // ここで消しておかないと find_sidecar 側だけ止めても効かない。
+                #[cfg(not(debug_assertions))]
+                {
+                    std::env::remove_var("YTDLP_PATH");
+                    std::env::remove_var("FFMPEG_PATH");
+                }
                 config.ytdlp_path = Some(find_sidecar(app.handle(), "YTDLP_PATH", "yt-dlp"));
                 config.ffmpeg_path = Some(find_sidecar(app.handle(), "FFMPEG_PATH", "ffmpeg"));
             }
@@ -211,6 +298,14 @@ pub fn run() {
                 {
                     window.show()?;
                     window.set_focus()?;
+                }
+                // Android は tauri.android.conf.json で visible: true にしてある
+                // （モバイルでは visible が無視されるという話もあるが、
+                // 効く環境で真っ暗にならないための保険として show も呼ぶ。
+                // モバイルでは未対応でエラーになり得るので結果は捨てる）
+                #[cfg(target_os = "android")]
+                {
+                    let _ = window.show();
                 }
             } else {
                 // 設定に窓が無い場合の保険（通常は tauri.conf.json の main を使う）

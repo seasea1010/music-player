@@ -10,13 +10,19 @@ fn track_input(track: &Value) -> TrackInput {
             .get(key)
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_string()
+            .chars()
+            .take(1000)
+            .collect::<String>()
     };
     TrackInput {
         title: s("title"),
         artist: s("artist"),
         track: s("track"),
-        duration: track.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        duration: track
+            .get("duration")
+            .and_then(Value::as_f64)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0),
         video_id: {
             let id = s("video_id");
             if id.is_empty() {
@@ -26,7 +32,13 @@ fn track_input(track: &Value) -> TrackInput {
             }
         },
         description: {
-            let d = s("description");
+            let d: String = track
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(20000)
+                .collect();
             if d.is_empty() {
                 None
             } else {

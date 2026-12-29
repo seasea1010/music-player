@@ -116,12 +116,95 @@ impl ProcessYtDlpRunner {
     }
 
     fn ytdlp_bin(&self) -> PathBuf {
+        // 更新済み yt-dlp（データフォルダ側）があればそちらを優先する。
+        // 同梱 sidecar は署名・書き込み不可の問題があるので書き換えない。
+        let updated = self
+            .base_dir
+            .join("bin")
+            .join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+        if updated.is_file() {
+            return updated;
+        }
         resolve_binary(&self.ytdlp_path, "YTDLP_PATH", &self.base_dir, "yt-dlp")
     }
 
     fn ffmpeg_bin(&self) -> PathBuf {
         resolve_binary(&self.ffmpeg_path, "FFMPEG_PATH", &self.base_dir, "ffmpeg")
     }
+}
+
+/// stdout の保持上限。プレイリスト200件の dump-json でも収まる大きさ。
+const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+/// stderr は末尾だけ保持する（エラー文面は末尾に出る）。
+const MAX_STDERR_BYTES: usize = 1024 * 1024;
+
+/// 子プロセス一式（孫の ffmpeg / deno 含む）を確実に殺すためのガード。
+/// future がタイムアウトで drop されたときに発動する。
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid else { return };
+        #[cfg(unix)]
+        {
+            // プロセスグループごと SIGKILL（負のPID指定）
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = pid;
+    }
+}
+
+/// パイプを最後まで読みつつ、保持量だけ上限で切る。
+/// `keep_tail` なら末尾、`false` なら先頭を保持する。
+async fn read_capped<R>(mut reader: R, cap: usize, keep_tail: bool) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if keep_tail {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > cap {
+                        let excess = buf.len() - cap;
+                        buf.drain(..excess);
+                    }
+                } else if buf.len() < cap {
+                    let take = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                // 上限を超えた分は読み捨てる（パイプ詰まり防止）
+            }
+        }
+    }
+    buf
 }
 
 async fn run_process(
@@ -140,6 +223,13 @@ async fn run_process(
         })
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // 孫プロセス（yt-dlp が起動する ffmpeg / deno）ごと殺せるよう
+    // 独立したプロセスグループで起動する
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
     // 環境変数のプロキシを拾うとYouTubeに弾かれることがあるので外す
     for key in [
         "http_proxy",
@@ -151,14 +241,34 @@ async fn run_process(
     ] {
         cmd.env_remove(key);
     }
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{label}を実行できません: {e}"))?;
+    let mut guard = ProcessGroupGuard { pid: child.id() };
+    let stdout_task = child.stdout.take().map(|out| {
+        tokio::spawn(read_capped(out, MAX_STDOUT_BYTES, false))
+    });
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| tokio::spawn(read_capped(err, MAX_STDERR_BYTES, true)));
+    let status = child
+        .wait()
         .await
-        .map_err(|e| format!("{label}を実行できません（{}）: {e}", bin.display()))?;
+        .map_err(|e| format!("{label}の終了待ちに失敗しました: {e}"))?;
+    let stdout = match stdout_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr = match stderr_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    guard.disarm();
     Ok(YtDlpOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        exit_code: status.code().unwrap_or(-1),
     })
 }
 
@@ -169,9 +279,42 @@ impl YtDlpRunner for ProcessYtDlpRunner {
     }
 
     fn update<'a>(&'a self) -> YtDlpFuture<'a> {
-        let bin = self.ytdlp_bin();
+        let base_dir = self.base_dir.clone();
+        let current = self.ytdlp_bin();
         Box::pin(async move {
-            run_process(bin, vec!["-U".to_string()], "yt-dlp", true).await
+            // 同梱 sidecar を直接書き換えると Mac の署名が壊れたり
+            // Program Files 配下で書けなかったりするので、更新は
+            // データフォルダ側（base_dir/bin/）のコピーに対して行う。
+            let bin_dir = base_dir.join("bin");
+            let target = bin_dir.join(if cfg!(windows) {
+                "yt-dlp.exe"
+            } else {
+                "yt-dlp"
+            });
+            if current != target {
+                tokio::fs::create_dir_all(&bin_dir)
+                    .await
+                    .map_err(|e| format!("更新先フォルダを作れません: {e}"))?;
+                // PATH 上の yt-dlp は場所が特定できないのでコピーできない
+                if !current.is_file() {
+                    return Err(
+                        "yt-dlpの場所が特定できないため更新できません".to_string()
+                    );
+                }
+                tokio::fs::copy(&current, &target)
+                    .await
+                    .map_err(|e| format!("yt-dlpをコピーできません: {e}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = tokio::fs::set_permissions(
+                        &target,
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .await;
+                }
+            }
+            run_process(target, vec!["-U".to_string()], "yt-dlp", true).await
         })
     }
 
