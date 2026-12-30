@@ -67,15 +67,7 @@ jobs:
       - name: player-core
         run: cargo check --locked --manifest-path crates/player-core/Cargo.toml
       - name: tauri-plugin-ytdlp
-        # このプラグイン単体の Cargo.lock はまだ無いので、あれば --locked、
-        # 無ければ警告を出して通常 check（src-tauri 側のロックでは固定される）。
-        run: |
-          if [ -f plugins/tauri-plugin-ytdlp/Cargo.lock ]; then
-            cargo check --locked --manifest-path plugins/tauri-plugin-ytdlp/Cargo.toml
-          else
-            echo "::warning::plugins/tauri-plugin-ytdlp/Cargo.lock が無いため --locked なしで check します"
-            cargo check --manifest-path plugins/tauri-plugin-ytdlp/Cargo.toml
-          fi
+        run: cargo check --locked --manifest-path plugins/tauri-plugin-ytdlp/Cargo.toml
       - name: src-tauri
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
 
@@ -195,7 +187,7 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: music-player-x86_64-pc-windows-msvc
+          name: music-player-windows-x64
           path: |
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
@@ -204,7 +196,7 @@ jobs:
         if: startsWith(matrix.os, 'macos')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: music-player-aarch64-apple-darwin
+          name: music-player-mac-arm64
           path: |
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/aarch64-apple-darwin/release/bundle/*.app.zip
@@ -213,7 +205,7 @@ jobs:
         if: startsWith(matrix.os, 'macos')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: music-player-x86_64-apple-darwin
+          name: music-player-mac-x64
           path: |
             src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/x86_64-apple-darwin/release/bundle/*.app.zip

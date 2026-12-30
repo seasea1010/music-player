@@ -104,7 +104,12 @@ networkSecurityConfig、arm64-v8a の abiFilters、adaptive アイコン）は
 
 push / 手動実行で、Linux の cargo check、Windows x64、
 Mac（Apple Silicon / Intel）、Android arm64 APK を
-並行ビルドして Artifact に上げる。
+並行ビルドして Artifact に上げる。Artifact 名は次のとおり。
+
+- `music-player-windows-x64`（NSIS インストーラー + MSI）
+- `music-player-mac-arm64`（Apple Silicon 向け DMG + .app.zip）
+- `music-player-mac-x64`（Intel 向け DMG + .app.zip）
+- `music-player-android-arm64`（デバッグ署名 APK）
 Actions 本体・Rust・Tauri CLI・yt-dlp・ffmpeg はすべて
 バージョン（と SHA256）をピン留めしてある。
 
