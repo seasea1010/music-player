@@ -491,3 +491,69 @@ jobs:
           name: music-player-android-arm64
           path: src-tauri/gen/android/app/build/outputs/apk/*/debug/*.apk
           if-no-files-found: error
+
+  release:
+    # Artifacts は zip 包みになるため、DMG / インストーラー / APK を
+    # 直接ダウンロードできるプレリリースも作る
+    name: prerelease (direct downloads)
+    needs: [desktop, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@018c76f57e49baa1b1ff96c23c5a03c20727c883 # v7.0.0
+        with:
+          path: dist
+      - name: ファイル名を分かりやすく整える
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          # Mac DMG（arm64 / x64）
+          for pair in "music-player-mac-arm64:mac-arm64" "music-player-mac-x64:mac-x64"; do
+            dir="${pair%%:*}"; label="${pair##*:}"
+            dmg="$(find "dist/$dir" -name '*.dmg' | head -n1)"
+            test -n "$dmg"
+            cp "$dmg" "release-assets/Music-Player-${label}.dmg"
+            appzip="$(find "dist/$dir" -name '*.app.zip' | head -n1 || true)"
+            if [ -n "$appzip" ]; then
+              cp "$appzip" "release-assets/Music-Player-${label}.app.zip"
+            fi
+          done
+          # Windows インストーラー
+          exe="$(find dist/music-player-windows-x64 -name '*-setup.exe' | head -n1)"
+          test -n "$exe"
+          cp "$exe" "release-assets/Music-Player-windows-x64-setup.exe"
+          msi="$(find dist/music-player-windows-x64 -name '*.msi' | head -n1 || true)"
+          if [ -n "$msi" ]; then
+            cp "$msi" "release-assets/Music-Player-windows-x64.msi"
+          fi
+          # Android APK
+          apk="$(find dist/music-player-android-arm64 -name '*.apk' | head -n1)"
+          test -n "$apk"
+          cp "$apk" "release-assets/Music-Player-android-arm64.apk"
+          ls -l release-assets
+      - name: プレリリースを作成
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="build-${{ github.run_number }}"
+          notes="Music Player 開発ビルド #${{ github.run_number }}（commit ${{ github.sha }}）
+
+          - Mac (Apple Silicon / M1等): Music-Player-mac-arm64.dmg
+          - Mac (Intel): Music-Player-mac-x64.dmg
+          - Windows: Music-Player-windows-x64-setup.exe
+          - Android: Music-Player-android-arm64.apk（デバッグ署名・動作確認用）
+
+          Macで「壊れているため開けません」と出たら、ターミナルで次を実行してください:
+          xattr -dr com.apple.quarantine \"/Applications/Music Player.app\""
+          gh release create "$tag" release-assets/* \
+            --repo "${{ github.repository }}" \
+            --title "Music Player build #${{ github.run_number }}" \
+            --notes "$notes" \
+            --prerelease \
+            --target "${{ github.sha }}"
+          echo "RELEASE_URL=https://github.com/${{ github.repository }}/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
