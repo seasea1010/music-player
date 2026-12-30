@@ -712,6 +712,7 @@ input[type=range]{--fill:50%}
       <select id="outputDevice" aria-label="出力デバイスの種類">
         <option value="flat">そのまま</option>
         <option value="earpods">EarPods</option>
+        <option value="fsbthd01">FS-BTHD01</option>
         <option value="airpods">AirPods</option>
         <option value="earbuds">イヤホン（カナル型）</option>
         <option value="headphones">ヘッドホン</option>
@@ -1020,9 +1021,12 @@ input[type=range]{--fill:50%}
       <label>曲間のフェード（秒）</label>
       <div class="seg" id="fadeSeg">
         <button data-fade="0" data-call="setFade" data-args='[0]'>なし</button>
-        <button data-fade="1" data-call="setFade" data-args='[1]'>1秒</button>
+        <button data-fade="-1" data-call="setFade" data-args='[-1]'>自動</button>
         <button data-fade="2" data-call="setFade" data-args='[2]'>2秒</button>
         <button data-fade="4" data-call="setFade" data-args='[4]'>4秒</button>
+        <button data-fade="6" data-call="setFade" data-args='[6]'>6秒</button>
+        <button data-fade="8" data-call="setFade" data-args='[8]'>8秒</button>
+        <button data-fade="12" data-call="setFade" data-args='[12]'>12秒</button>
       </div>
     </div>
     <div class="group">
@@ -1168,6 +1172,9 @@ const DEVICE_PROFILES={
   // EarPods: 開放型で低音が逃げ、高域が刺さりやすい。低域を厚く補い、
   // 4-8kHzの刺さりを抑え、軽いコンプで小音量でも聞き取りやすく。
   earpods:{eq:[5,5,4,2,0,0,-1,-2,-1,0],comp:{threshold:-16,ratio:2.2},trim:1},
+  // FS-BTHD01: 40mm密閉型、ウォーム系で低音強め・高音は籠もりがち。
+  // Bluetooth接続時に音量が跳ね上がる個体報告があるためトリムで抑える。
+  fsbthd01:{eq:[-3,-3,-2,-1,0,1,2,3,4,4],comp:{threshold:-17,ratio:2},trim:-3},
   airpods:{eq:[3,3,2,1,0,0,0,1,1,0],comp:{threshold:-18,ratio:1.8},trim:0},
   earbuds:{eq:[2,2,1,0,0,0,0,1,2,1],comp:{threshold:-18,ratio:1.8},trim:0},
   headphones:{eq:[1,1,0,0,0,0,0,0,1,1],comp:null,trim:0},
@@ -1435,9 +1442,9 @@ function sanitizeState(s){
     speed:clampNum(s.speed,0.25,4,1),
     eqMode:['flat','bass','vocal','nightcore','rock','pop','jazz','treble','custom'].includes(s.eqMode)?s.eqMode:'flat',
     eqBands:sanitizeEqBands(s.eqBands),
-    outputDevice:['flat','earpods','airpods','earbuds','headphones','speaker','car','tv','phone','laptop'].includes(s.outputDevice)?s.outputDevice:'flat',
+    outputDevice:['flat','earpods','fsbthd01','airpods','earbuds','headphones','speaker','car','tv','phone','laptop'].includes(s.outputDevice)?s.outputDevice:'flat',
     volume:clampNum(s.volume,0,200,100), muted:!!s.muted,
-    fadeSec:clampNum(s.fadeSec,0,30,0),
+    fadeSec:clampNum(s.fadeSec,-1,12,0),
     lyricsSource:/^(auto|lrclib|musixmatch|netease|kugou|qq|kuwo|genius|vocadb|utanet|jlyric|petitlyrics|lyricsovh|azlyrics|vagalume|letras|description|captions:[A-Za-z0-9_.-]+)$/.test(s.lyricsSource||'')?s.lyricsSource:'auto',
     lyricsOffset:clampNum(s.lyricsOffset,-10,10,0),
     pos:clampNum(s.pos,0,86400,0), posUid:capStr(s.posUid,64),
@@ -1883,13 +1890,14 @@ async function playAt(index, opts){
 }
 function fadeIn(token){
   if(!gainNode){ applyVolume(); return; }
-  const target=muted?0:volume/100, t0=performance.now();
-  const dur=Math.max(50,fadeSec*500);
+  const trim=(DEVICE_PROFILES[outputDevice]||DEVICE_PROFILES.flat).trim||0;
+  const target=muted?0:(volume/100)*Math.pow(10,trim/20), t0=performance.now();
+  const dur=Math.max(50,effectiveFadeSec()*500);
   (function step(){
     if(token!==playRequest || audio.paused){ applyVolume(); return; }
     const p=(performance.now()-t0)/dur;
     if(p>=1){ applyVolume(); return; }
-    gainNode.gain.value=target*p;
+    gainNode.gain.value=target*Math.sin(p*Math.PI/2);
     requestAnimationFrame(step);
   })();
 }
@@ -2028,19 +2036,20 @@ async function previousTrack(){
 }
 function fadeOutIn(fn){
   const token=++fadeToken;
-  if(!fadeSec||audio.paused||!gainNode){ fadeInToken=0; fn(); return; }
+  ensureAudioGraph();
+  if(!effectiveFadeSec()||audio.paused||!gainNode){ fadeInToken=0; fn(); return; }
   const startVol=gainNode.gain.value, t0=performance.now();
   (function step(){
     if(token!==fadeToken) return; // 連打・一時停止で古いフェードを無効化
-    if(audio.paused){ applyVolume(); return; }
-    const p=(performance.now()-t0)/(fadeSec*500);
+    if(audio.paused&&!audio.ended){ applyVolume(); return; }
+    const p=(performance.now()-t0)/(effectiveFadeSec()*500);
     if(p>=1){
       gainNode.gain.value=0;
       fadeInToken=playRequest+1; // 次のplayAtの世代にフェードインを紐付け
       fn();
       return;
     }
-    gainNode.gain.value=startVol*(1-p);
+    gainNode.gain.value=startVol*Math.cos(Math.min(1,p)*Math.PI/2);
     requestAnimationFrame(step);
   })();
 }
@@ -2052,12 +2061,33 @@ audio.addEventListener('ended',()=>{
     return;
   }
   lastCountedUid=null; silenceSince=0; lastPosForStats=null;
+  if(effectiveFadeSec()) fadeInToken=playRequest+1;
   nextTrack(false);
 });
 let silenceSince=0;
 let silenceBuf=null;
+let endFadeUid=null;
 audio.addEventListener('timeupdate',()=>{
   renderProgress(); updateLyricsHighlight();
+  const fs=effectiveFadeSec(), d=audio.duration||0, t=current();
+  if(fs&&d&&t&&!audio.paused&&repeatMode!=='one'){
+    const remain=d-audio.currentTime;
+    if(remain<=fs/2&&remain>0&&endFadeUid!==t.uid){
+      endFadeUid=t.uid; ensureAudioGraph();
+      if(gainNode){
+        const startVol=gainNode.gain.value, t0=performance.now();
+        const token=++fadeToken;
+        (function step(){
+          if(token!==fadeToken||audio.paused) return;
+          const p=(performance.now()-t0)/(fs*500);
+          if(p>=1){ gainNode.gain.value=0; return; }
+          gainNode.gain.value=startVol*Math.cos(p*Math.PI/2);
+          requestAnimationFrame(step);
+        })();
+      }
+    }
+    if(remain>fs) endFadeUid=null;
+  }
   const t=audio.currentTime;
   if(!audio.paused&&lastPosForStats!==null){
     const delta=t-lastPosForStats;
@@ -2154,7 +2184,16 @@ function setEq(m){ eqMode=m; ensureAudioGraph(); applyEq(); applySpeed(); render
 function setVolume(v){ volume=+v; muted=false; ensureAudioGraph(); applyVolume(); saveState(); }
 function toggleMute(){ muted=!muted; applyVolume(); saveState(); }
 function setPan(v){ if(panNode) panNode.pan.value=v/100; saveState(); }
-function setFade(v){ fadeSec=v; renderSegs(); saveState(); }
+function effectiveFadeSec(){
+  if(!fadeSec) return 0;
+  if(fadeSec>0) return fadeSec;
+  const d=audio.duration||(current()?current().duration:0)||0;
+  if(d&&d<60) return 2;
+  if(d&&d<150) return 4;
+  return 6;
+}
+function setFade(v){ fadeSec=v; ensureAudioGraph(); renderSegs(); saveState();
+  toast(v===0?'クロスフェードをオフにしました':v<0?'自動クロスフェードをオンにしました':'クロスフェード '+v+'秒'); }
 function setSleep(min){
   sleepMin=min; sleepAt=min?Date.now()+min*60000:0;
   clearTimeout(sleepTimerId); sleepTimerId=null;
