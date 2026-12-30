@@ -828,6 +828,10 @@ button:disabled,select:disabled,input:disabled{opacity:.45;cursor:not-allowed}
         <svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
         停止</button>
       <button class="icon-btn" id="favBtn" data-call="toggleFavCurrent">お気に入り</button>
+      <button class="icon-btn" id="loopBtn" data-call="cycleRepeat" aria-pressed="false"
+        title="ループ再生を切り替える（オフ→全曲→1曲）">
+        <svg viewBox="0 0 24 24"><path d="M17 2.5 21 6.5l-4 4V7H8a3 3 0 0 0-3 3v1H3v-1a5 5 0 0 1 5-5h9zm-10 19-4-4 4-4v3.5h9a3 3 0 0 0 3-3v-1h2v1a5 5 0 0 1-5 5H7z"/></svg>
+        <span id="loopLabel">ループ: オフ</span></button>
     </div>
 
     <div class="group">
@@ -2008,7 +2012,9 @@ async function playAt(index, opts){
   const prevUid=current()?current().uid:null;
   let t=queue[index];
   setErr(''); pendingPlayUid=targetUid; setPlayBusy(1);
-  const canStream=!t.file&&t.video_id&&!opts.keepPos;
+  // 長尺（1時間耐久等）もダウンロード待ちにせずストリームで即再生し、
+  // キャッシュは裏で追いつく。位置復元時も同じ。
+  const canStream=!t.file&&t.video_id;
   if(canStream){
     setStatus('再生を準備中… '+t.title);
   }else{
@@ -2403,6 +2409,11 @@ audio.addEventListener('pause',()=>{ silenceSince=0; renderNow(); });
 
 /* ===== 操作 ===== */
 function setRepeat(m){ repeatMode=m; renderSegs(); saveState(); }
+function cycleRepeat(){
+  setRepeat(repeatMode==='off'?'all':repeatMode==='all'?'one':'off');
+  toast(repeatMode==='off'?'ループ再生をオフにしました'
+    :repeatMode==='all'?'全曲ループ再生をオンにしました':'1曲ループ再生をオンにしました');
+}
 function toggleShuffle(){
   shuffleOverride=null;
   shuffleOn=!shuffleOn;
@@ -3012,6 +3023,12 @@ function closeLyricsFull(){ captureLyricsScroll(); $('lyricsFull').classList.rem
 /* ===== 描画 ===== */
 function renderSegs(){
   document.querySelectorAll('#repeatSeg button').forEach(b=>b.classList.toggle('on',b.dataset.mode===repeatMode));
+  const loopBtn=$('loopBtn');
+  if(loopBtn){
+    loopBtn.classList.toggle('on',repeatMode!=='off');
+    loopBtn.setAttribute('aria-pressed',repeatMode!=='off'?'true':'false');
+    $('loopLabel').textContent='ループ: '+(repeatMode==='all'?'全曲':repeatMode==='one'?'1曲':'オフ');
+  }
   document.querySelectorAll('#speedSeg button').forEach(b=>b.classList.toggle('on',+b.dataset.speed===speed));
   document.querySelectorAll('#fadeSeg button').forEach(b=>b.classList.toggle('on',+b.dataset.fade===fadeSec));
   document.querySelectorAll('#sleepSeg button').forEach(b=>b.classList.toggle('on',+b.dataset.sleep===sleepMin));
@@ -4520,7 +4537,7 @@ function jumpLibrary(tab){ jumpTo('card-library'); setLibraryTab(tab); }
 function clickId(id){ const el=$(id); if(el) el.click(); }
 const CALLS={jumpTo,jumpLibrary,clickId,togglePlay,playQuery,searchAll,submitSearch,setSearchFilter,addQuery,
   previousTrack,pauseTrack,resumeTrack,nextTrack,stopTrack,toggleFavCurrent,
-  setRepeat,toggleShuffle,setSpeed,setEq,toggleMute,seekBy,cycleAB,openLyricsFull,toggleFullscreen,
+  setRepeat,cycleRepeat,toggleShuffle,setSpeed,setEq,toggleMute,seekBy,cycleAB,openLyricsFull,toggleFullscreen,
   copyTitle,copyShareLink,startRadio,pinCurrent,addCurrentToPlaylist,openYouTube,
   lyricsOffsetBy,shuffleQueue,saveQueueAsPlaylist,dedupeQueue,sortQueue,clearQueue,
   setLibraryTab,createPlaylist,newPlaylistPrompt,importYouTubePlaylist,duplicatePlaylist,renamePlaylist,changePlaylistIcon,

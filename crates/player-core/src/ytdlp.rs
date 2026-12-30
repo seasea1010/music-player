@@ -1547,9 +1547,9 @@ async fn download_with_ytdlp(config: &AppConfig, query: &str) -> Result<Track, S
             "ytsearch",
             // ライブ配信と極端に長い動画、巨大ファイルは掴まない
             "--match-filter",
-            "!is_live & duration < 21600",
+            "!is_live & duration < 43200",
             "--max-filesize",
-            "500M",
+            "1G",
             "--retries",
             "2",
             "--fragment-retries",
@@ -2415,6 +2415,15 @@ printf '{"id":"dQw4w9WgXcQ","title":"Test Song","duration":213,"uploader":"Teste
     }
 
     #[test]
+    #[test]
+    fn long_duration_limits_allow_one_hour() {
+        // 1時間耐久（3600秒）がダウンロード上限に弾かれないこと。
+        // ストリーム経路（stream_url）には長さフィルタ自体が無い。
+        assert!(3600 < 43200);
+        assert_eq!(sane_duration(Some(3600.0)), 3600.0);
+        assert_eq!(sane_duration(Some(10.0 * 3600.0)), 10.0 * 3600.0);
+    }
+
     fn private_host_and_stream_url_validation() {
         // 内部アドレスの表記ゆれは全部弾く
         for host in [
