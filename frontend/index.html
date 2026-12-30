@@ -1288,6 +1288,7 @@ class TtlCache{
   get(k){ const e=this.map.get(k);
     if(!e||Date.now()-e.at>e.ttl){ this.map.delete(k); return null; }
     this.map.delete(k); this.map.set(k,e); return e.value; }
+  delete(k){ this.map.delete(k); }
   set(k,v,ttl){ this.map.delete(k);
     this.map.set(k,{at:Date.now(),value:v,ttl:ttl||5*60*1000});
     while(this.map.size>this.max) this.map.delete(this.map.keys().next().value); }
@@ -2319,7 +2320,14 @@ async function loadLyrics(){
   }
   renderLyrics(); renderLyricsSourceOptions();
 }
-function setLyricsSource(v){ lyricsSource=v; saveState(); loadLyrics(); prefetchNext(); }
+function setLyricsSource(v){
+  lyricsSource=v; saveState();
+  const t=current();
+  if(t) lyricsCache.delete(lyricsCacheKey(t));
+  lyrics={lines:[],plain:'',status:'loading',provider:''};
+  renderLyrics();
+  loadLyrics(); prefetchNext();
+}
 function lyricsOffsetBy(d){
   lyricsOffset=Math.max(-10,Math.min(10,Math.round((lyricsOffset+d)*10)/10));
   $('lyricsOffsetLabel').textContent=(lyricsOffset>0?'+':'')+lyricsOffset.toFixed(1)+'秒';
@@ -2382,7 +2390,9 @@ function lyricsHtml(){
   if(lyrics.plain) return '<div class="plain">'+lyrics.plain.split('\n').map(t=>
     esc(t)+translatedLine(t)).join('<br>')+'</div>';
   if(!current()) return emptyHtml('歌詞','再生すると歌詞を自動で取得します');
-  return emptyHtml('歌詞が見つかりませんでした','歌詞ソースを変えると見つかるかも');
+  return emptyHtml('歌詞が見つかりませんでした',
+    lyricsSource==='auto'?'別の曲で試すか、歌詞ソースを変えてみてください'
+      :'このソースでは見つかりませんでした。「自動」に戻すと全ソースを探します');
 }
 function lyricsKeydown(e){
   const line=e.target.closest('.line'); if(!line) return;

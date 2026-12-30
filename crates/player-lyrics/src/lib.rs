@@ -464,6 +464,11 @@ fn clean_title(title: &str) -> String {
         }
     });
     let t = suffix.replace_all(&t, " ");
+    static FEAT: OnceLock<Regex> = OnceLock::new();
+    let feat = FEAT.get_or_init(|| {
+        Regex::new(r"(?i)\s*(feat\.?|ft\.?|featuring|with)\s+.+$").unwrap()
+    });
+    let t = feat.replace_all(&t, " ");
     let t = t.trim().trim_matches(['-', '–', '—', '|', '/']).trim();
     space.replace_all(t, " ").trim().to_string()
 }
@@ -646,18 +651,22 @@ fn similarity(a: &str, b: &str) -> f64 {
 /// 候補が対象曲らしいかの足切り。曲名がほぼ一致すれば歌手表記違い
 /// （ローマ字/漢字）でも通し、曲名が中程度なら歌手の一致も要求する。
 fn match_ok(ctx: &Ctx, cand_track: &str, cand_artist: &str) -> bool {
-    let title_sim = similarity(&ctx.track, cand_track);
-    if title_sim >= 0.85 {
-        return true;
-    }
-    if title_sim < 0.45 {
+    let title_sim = similarity(&clean_title(&ctx.track), &clean_title(cand_track));
+    if title_sim < 0.55 {
         return false;
     }
     if ctx.artist.is_empty() || cand_artist.is_empty() {
-        return title_sim >= 0.6;
+        return title_sim >= 0.8;
     }
-    let artist_sim = similarity(&ctx.artist, cand_artist);
-    title_sim >= 0.6 && artist_sim >= 0.25 || title_sim >= 0.5 && artist_sim >= 0.5
+    let artist_sim = similarity(&ctx.artist, cand_artist)
+        .max(similarity(&clean_title(&ctx.artist), &clean_title(cand_artist)));
+    // 曲名完全一致はローマ字/かな表記違いの歌手でも通す
+    // （再生時間での棄却は各ソース側で行う）
+    if title_sim >= 0.95 {
+        return true;
+    }
+    title_sim >= 0.8 && artist_sim >= 0.35
+        || title_sim >= 0.65 && artist_sim >= 0.6
 }
 
 /// 歌手名・曲名の推定（Python版 _lyrics_meta 相当）。
@@ -902,12 +911,21 @@ async fn fetch_lrclib(ctx: Ctx) -> Option<LyricsResult> {
     sort_by_score_desc(&mut candidates, &score);
     // 誤マッチ足切りを通る最上位候補だけ採用
     let best = candidates.iter().find(|c| {
-        let title_sim = similarity(&ctx.track, &jstr(c, "trackName"))
-            .max(similarity(&cleaned, &jstr(c, "trackName")));
-        title_sim >= 0.85
-            || (title_sim >= 0.5
-                && (ctx.artist.is_empty()
-                    || similarity(&ctx.artist, &jstr(c, "artistName")) >= 0.3))
+        let title_sim = similarity(&clean_title(&ctx.track), &clean_title(&jstr(c, "trackName")));
+        let artist_sim = similarity(&ctx.artist, &jstr(c, "artistName"));
+        let dur_diff = if ctx.duration > 0.0 && jf64(c, "duration") > 0.0 {
+            (jf64(c, "duration") - ctx.duration).abs()
+        } else {
+            0.0
+        };
+        // 再生時間が大きく違う候補は別曲・別バージョンとして棄却
+        if dur_diff > 25.0 {
+            return false;
+        }
+        if title_sim >= 0.95 {
+            return ctx.artist.is_empty() || artist_sim >= 0.2;
+        }
+        title_sim >= 0.8 && (ctx.artist.is_empty() || artist_sim >= 0.35)
     })?;
     let diff = if ctx.duration > 0.0 && jf64(best, "duration") > 0.0 {
         (jf64(best, "duration") - ctx.duration).abs()
@@ -2536,18 +2554,20 @@ pub async fn fetch_lyrics(track: &TrackInput, source: &str) -> Option<LyricsResu
         {
             return Some(result);
         }
-        return fetch_all(&ctx).await;
+        return None;
     }
     if source != "auto" && !source.is_empty() {
         let found = providers().into_iter().find(|(id, _, _)| *id == source);
         match found {
             Some((_id, _name, func)) => {
-                // 指定ソース経路にも全体タイムアウト
+                // 指定ソース経路にも全体タイムアウト。
+                // 失敗しても他ソースへ落とさない（切替が効かない原因になるため）。
                 if let Ok(Some(result)) =
                     tokio::time::timeout(Duration::from_secs(20), func(ctx.clone())).await
                 {
                     return Some(result);
                 }
+                return None;
             }
             // 不明なsourceは黙って全ソース取得にせずエラー扱い
             None => return None,
