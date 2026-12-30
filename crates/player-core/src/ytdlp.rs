@@ -986,6 +986,37 @@ async fn innertube_search(
     }
 }
 
+/// 入力中のキーワード候補（曲そのものではなく検索語の候補）。
+/// YouTube のサジェストAPIから取得する。
+pub async fn suggest_keywords(http: &reqwest::Client, query: &str) -> Vec<String> {
+    let resp = http
+        .get("https://suggestqueries.google.com/complete/search")
+        .query(&[("client", "firefox"), ("ds", "yt"), ("hl", "ja"), ("q", query)])
+        .header("User-Agent", BROWSER_UA)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    let Ok(resp) = resp else { return Vec::new() };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(data) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    data.get(1)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.chars().take(100).collect::<String>())
+                .filter(|s| !s.trim().is_empty())
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn runs_text(v: Option<&Value>) -> String {
     let Some(v) = v else { return String::new() };
     if let Some(s) = v.get("simpleText").and_then(Value::as_str) {

@@ -503,28 +503,16 @@ async fn api_suggest(
     {
         return ok(json!({ "items": hit }));
     }
-    // 候補検索で本検索・再生を圧迫しないよう、空きが無ければ諦める
-    let Ok(_permit) = state.ytdlp_semaphore.try_acquire() else {
-        return ok(json!({ "items": [] }));
-    };
-    let search = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        ytdlp::search_tracks(&state.config, &state.http, q, 6),
-    )
-    .await
-    .unwrap_or_else(|_| Err("timeout".to_string()));
-    match search {
-        Ok(tracks) => {
-            let items: Vec<Value> = tracks
-                .iter()
-                .map(|t| json!({ "title": t.title, "url": t.url }))
-                .collect();
-            let value = Value::Array(items);
-            state.search_cache.put(key, value.clone());
-            ok(json!({ "items": value }))
-        }
-        Err(_) => ok(json!({ "items": [] })),
-    }
+    // 入力中に出すのは曲ではなくキーワード候補だけ
+    let keywords = ytdlp::suggest_keywords(&state.http, q).await;
+    let value = Value::Array(
+        keywords
+            .into_iter()
+            .map(|k| json!({ "keyword": k }))
+            .collect(),
+    );
+    state.search_cache.put(key, value.clone());
+    ok(json!({ "items": value }))
 }
 
 // ===== 歌詞・SponsorBlock =====
