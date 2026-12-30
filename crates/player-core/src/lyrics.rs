@@ -23,13 +23,15 @@ fn track_input(track: &Value) -> TrackInput {
             .get("duration")
             .and_then(Value::as_f64)
             .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.min(24.0 * 3600.0))
             .unwrap_or(0.0),
         video_id: {
+            // 検証済みIDだけ外部取得へ渡す
             let id = s("video_id");
-            if id.is_empty() {
-                None
-            } else {
+            if crate::ytdlp::is_video_id(&id) {
                 Some(id)
+            } else {
+                None
             }
         },
         description: {
@@ -59,7 +61,10 @@ fn track_input(track: &Value) -> TrackInput {
 pub async fn fetch_lyrics(track: &Value, source: &str) -> Result<Value, String> {
     let input = track_input(track);
     // 字幕一覧は別taskで並行実行（入力は複製して所有させる）
-    let mut captions_task = if input.video_id.is_some() {
+    // 字幕一覧は要るときだけ取りに行く（歌詞ソース指定時は
+    // YouTubeへの余分な照会をしない）
+    let want_captions = source == "auto" || source.starts_with("captions");
+    let mut captions_task = if want_captions && input.video_id.is_some() {
         let captions_input = track_input(track);
         Some(tokio::spawn(async move {
             player_lyrics::list_caption_tracks(&captions_input).await

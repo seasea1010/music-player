@@ -236,10 +236,15 @@ impl Track {
             artist: artist.to_string(),
             track: String::new(),
             video_id: video_id.to_string(),
-            thumbnail: if thumbnail.is_empty() {
-                format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg")
-            } else {
-                thumbnail.to_string()
+            thumbnail: {
+                let sane = ytdlp::sane_thumbnail(thumbnail);
+                if sane.is_empty() && ytdlp::is_video_id(video_id) {
+                    format!(
+                        "https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+                    )
+                } else {
+                    sane
+                }
             },
             chapters: Value::Array(vec![]),
             abr: 0.0,
@@ -247,7 +252,11 @@ impl Track {
             source: "youtube".to_string(),
             file: String::new(),
             area: "cache".to_string(),
-            url: format!("https://www.youtube.com/watch?v={video_id}"),
+            url: if ytdlp::is_video_id(video_id) {
+                format!("https://www.youtube.com/watch?v={video_id}")
+            } else {
+                String::new()
+            },
             description: String::new(),
         }
     }
@@ -394,6 +403,8 @@ pub struct AppState {
     pub translate_semaphore: Arc<tokio::sync::Semaphore>,
     /// 字幕一覧取得の同時実行上限
     pub captions_semaphore: Arc<tokio::sync::Semaphore>,
+    /// アップロードの同時実行上限
+    pub upload_semaphore: Arc<tokio::sync::Semaphore>,
     /// ストリーム再生時の裏ダウンロード task の上限
     /// （実行中＋待機中。Range 連打で spawn が積み上がらないように）
     pub background_prepare_semaphore: Arc<tokio::sync::Semaphore>,
@@ -561,6 +572,7 @@ impl AppState {
             lyrics_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             translate_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             captions_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            upload_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             background_prepare_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
             background_prepare_inflight: std::sync::Mutex::new(
                 std::collections::HashSet::new(),

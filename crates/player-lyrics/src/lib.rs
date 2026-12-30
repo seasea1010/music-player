@@ -86,20 +86,43 @@ struct Ctx {
     description: Option<String>,
 }
 
+fn cap_input(s: &str, max_chars: usize, keep_newlines: bool) -> String {
+    s.chars()
+        .filter(|c| {
+            (!c.is_control() || (keep_newlines && *c == '\n'))
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 impl Ctx {
     fn from_input(input: &TrackInput) -> Self {
-        let (artist, track) = lyrics_meta(&input.title, &input.artist, &input.track);
+        // 外部送信量と処理量の上限。曲名・歌手名は300字、概要欄は2万字まで。
+        let title = cap_input(&input.title, 300, false);
+        let artist_in = cap_input(&input.artist, 300, false);
+        let track_in = cap_input(&input.track, 300, false);
+        let (artist, track) = lyrics_meta(&title, &artist_in, &track_in);
         Ctx {
-            title: input.title.clone(),
-            artist,
-            track,
+            title,
+            artist: cap_input(&artist, 300, false),
+            track: cap_input(&track, 300, false),
             duration: if input.duration.is_finite() && input.duration > 0.0 {
                 input.duration.min(6.0 * 3600.0)
             } else {
                 0.0
             },
-            video_id: input.video_id.clone().filter(|v| !v.is_empty()),
-            description: input.description.clone(),
+            video_id: input
+                .video_id
+                .clone()
+                .filter(|v| valid_video_id(v)),
+            description: input
+                .description
+                .as_deref()
+                .map(|d| cap_input(d, 20_000, true))
+                .filter(|d| !d.is_empty()),
         }
     }
     fn query_track_artist(&self) -> String {
@@ -171,10 +194,58 @@ fn host_is_internal(host: &str) -> bool {
         || host.ends_with(".home")
 }
 
+/// 外部送信先の許可リスト（ホストサフィックス）。初期URLもリダイレクト先も
+/// ここ以外へは送らない。応答中URLやリダイレクトで未知の第三者・内部
+/// アドレスへ曲情報やCookieが漏れる経路を塞ぐ。
+const ALLOWED_HOST_SUFFIXES: &[&str] = &[
+    "lrclib.net",
+    "musixmatch.com",
+    "music.163.com",
+    "youtube.com",
+    "googlevideo.com",
+    "lyrics.ovh",
+    "genius.com",
+    "azlyrics.com",
+    "kugou.com",
+    "y.qq.com",
+    "kuwo.cn",
+    "vocadb.net",
+    "touhoudb.com",
+    "utaitedb.net",
+    "uta-net.com",
+    "j-lyric.net",
+    "petitlyrics.com",
+    "vagalume.com.br",
+    "letras.mus.br",
+];
+
+fn host_allowed(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    !host_is_internal(&host)
+        && ALLOWED_HOST_SUFFIXES
+            .iter()
+            .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// 送信前検証: https・許可ホスト・userinfo無し・標準ポートのみ。
+/// 文字列分割ではなくURLパーサで判定する（バックスラッシュ等で
+/// パーサと判定がずれる SSRF バイパスを防ぐ）。
+fn validate_outgoing_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(parsed.port(), None | Some(443))
+        && parsed.host_str().map(host_allowed).unwrap_or(false)
+}
+
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .https_only(true)
             .user_agent(BROWSER_UA)
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
@@ -182,14 +253,14 @@ fn client() -> &'static reqwest::Client {
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.url().scheme() != "https" {
                     attempt.error("redirect to non-https blocked")
-                } else if attempt
-                    .url()
-                    .host_str()
-                    .map(host_is_internal)
-                    .unwrap_or(true)
+                } else if !attempt.url().username().is_empty()
+                    || attempt.url().password().is_some()
+                    || !matches!(attempt.url().port(), None | Some(443))
+                    || !attempt.url().host_str().map(host_allowed).unwrap_or(false)
                 {
-                    // 公開サイトを装って内部アドレスへ飛ばすリダイレクトを止める
-                    attempt.error("redirect to internal address blocked")
+                    // 許可リスト外（内部アドレス・未知の第三者）への
+                    // リダイレクトを止める。Referer等の漏れも防ぐ。
+                    attempt.error("redirect to non-allowlisted host blocked")
                 } else if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
                 } else {
@@ -197,7 +268,15 @@ fn client() -> &'static reqwest::Client {
                 }
             }))
             .build()
-            .expect("HTTPクライアントを構築できない")
+            .unwrap_or_else(|_| {
+                reqwest::Client::builder()
+                    .https_only(true)
+                    .timeout(Duration::from_secs(10))
+                    .connect_timeout(Duration::from_secs(5))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("HTTPクライアントを構築できない")
+            })
     })
 }
 
@@ -267,8 +346,21 @@ async fn read_response(
         .filter_map(|v| {
             let pair = v.split(';').next()?.trim();
             let (name, value) = pair.split_once('=')?;
-            Some((name.trim().to_string(), value.trim().to_string()))
+            let (name, value) = (name.trim(), value.trim());
+            // Cookieヘッダへそのまま戻すため、注入材料になる形は捨てる
+            let name_ok = !name.is_empty()
+                && name.len() <= 64
+                && name.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~')
+                });
+            let value_ok = value.len() <= 1024
+                && value
+                    .chars()
+                    .all(|c| ('!'..='~').contains(&c) && c != ';' && c != ',');
+            (name_ok && value_ok).then(|| (name.to_string(), value.to_string()))
         })
+        .take(20)
         .collect();
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.ok()? {
@@ -288,6 +380,9 @@ async fn http_get_full(
     headers: &[(&str, &str)],
     fallback: Option<&'static encoding_rs::Encoding>,
 ) -> Option<HttpResponse> {
+    if !validate_outgoing_url(url) {
+        return None;
+    }
     let mut req = client().get(url);
     for (k, v) in headers {
         req = req.header(*k, *v);
@@ -312,6 +407,9 @@ async fn http_post_form_full(
     headers: &[(&str, &str)],
     form: &[(&str, &str)],
 ) -> Option<HttpResponse> {
+    if !validate_outgoing_url(url) {
+        return None;
+    }
     let mut req = client()
         .post(url)
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -331,6 +429,9 @@ async fn http_post_form(
 }
 
 async fn http_post_json(url: &str, body: &Value) -> Option<Value> {
+    if !validate_outgoing_url(url) {
+        return None;
+    }
     let resp = client()
         .post(url)
         .header("Content-Type", "application/json")
@@ -348,21 +449,20 @@ async fn http_json(url: &str, headers: &[(&str, &str)]) -> Option<Value> {
 
 /// 応答中URLを開く前の検証。https かつ許可ホスト（サフィックス一致）のみ。
 fn url_allowed(url: &str, allowed_suffixes: &[&str]) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("");
-    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-    if host.is_empty()
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
-        || host_is_internal(&host)
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.port(), None | Some(443))
     {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    if host_is_internal(&host) {
         return false;
     }
     allowed_suffixes
@@ -469,7 +569,8 @@ fn extract_elements(html: &str, open_re: &Regex, tag: &str) -> Vec<String> {
     let open_tag = Regex::new(&format!(r"(?i)<{tag}(\s|>|/>)")).unwrap();
     let close_tag = Regex::new(&format!(r"(?i)</{tag}\s*>")).unwrap();
     let mut out = Vec::new();
-    for m in open_re.find_iter(html) {
+    // 悪意あるページで開きタグ大量×末尾走査の二乗時間にならないよう上限を付ける
+    for m in open_re.find_iter(html).take(32) {
         let Some(tag_end_rel) = html[m.start()..].find('>') else {
             continue;
         };
@@ -480,9 +581,14 @@ fn extract_elements(html: &str, open_re: &Regex, tag: &str) -> Vec<String> {
         let mut depth = 1i32;
         let mut pos = inner_start;
         let mut inner_end = None;
-        while pos < html.len() {
-            let next_open = open_tag.find(&html[pos..]).map(|mm| pos + mm.start());
-            let next_close = close_tag.find(&html[pos..]).map(|mm| pos + mm.start());
+        let scan_limit = html.len().min(inner_start.saturating_add(1_000_000));
+        while pos < scan_limit {
+            let mut limit = scan_limit;
+            while limit > pos && !html.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            let next_open = open_tag.find(&html[pos..limit]).map(|mm| pos + mm.start());
+            let next_close = close_tag.find(&html[pos..limit]).map(|mm| pos + mm.start());
             match (next_open, next_close) {
                 (Some(o), Some(c)) if o < c => {
                     depth += 1;
@@ -510,6 +616,23 @@ fn extract_elements(html: &str, open_re: &Regex, tag: &str) -> Vec<String> {
 }
 
 fn strip_tags(fragment: &str) -> String {
+    static DANGEROUS: OnceLock<Regex> = OnceLock::new();
+    static DANGEROUS_UNCLOSED: OnceLock<Regex> = OnceLock::new();
+    let dangerous = DANGEROUS.get_or_init(|| {
+        Regex::new(r"(?is)<(script|style|noscript|iframe|object|embed|template|svg|math)\b[^>]*>.*?</(script|style|noscript|iframe|object|embed|template|svg|math)\s*>").unwrap()
+    });
+    let dangerous_unclosed = DANGEROUS_UNCLOSED.get_or_init(|| {
+        Regex::new(r"(?is)<(script|style|noscript|iframe|object|embed|template|svg|math)\b[^>]*>.*$").unwrap()
+    });
+    let fragment_owned;
+    let fragment = if dangerous.is_match(fragment) || dangerous_unclosed.is_match(fragment) {
+        fragment_owned = dangerous_unclosed
+            .replace_all(&dangerous.replace_all(fragment, " "), " ")
+            .into_owned();
+        &fragment_owned
+    } else {
+        fragment
+    };
     static BR: OnceLock<Regex> = OnceLock::new();
     static CLOSE: OnceLock<Regex> = OnceLock::new();
     static TAG: OnceLock<Regex> = OnceLock::new();
@@ -574,6 +697,9 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
         .clamp(-60_000.0, 60_000.0);
     let mut lines = Vec::new();
     for raw in text.lines() {
+        if lines.len() >= 5_000 {
+            break;
+        }
         let raw = raw.trim();
         let mut times = Vec::new();
         let mut rest = raw;
@@ -596,11 +722,15 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
             }
             rest = &rest[c.get(0).unwrap().end()..];
         }
-        let body = rest.trim();
-        for time in times {
+        let body: String = rest.trim().chars().take(1_000).collect();
+        // 1行に大量のタイムスタンプを付けて複製で膨らませる入力を止める
+        for time in times.into_iter().take(16) {
+            if lines.len() >= 5_000 {
+                break;
+            }
             lines.push(LyricLine {
                 time,
-                text: body.to_string(),
+                text: body.clone(),
             });
         }
     }
@@ -620,7 +750,7 @@ fn is_credit_line(text: &str) -> bool {
 fn clean_synced(lines: Vec<LyricLine>, duration: f64) -> Vec<LyricLine> {
     let mut out: Vec<LyricLine> = Vec::new();
     for ln in lines {
-        let text = ln.text.trim().to_string();
+        let text: String = ln.text.trim().chars().take(1_000).collect();
         if text.is_empty() || is_credit_line(&text) {
             continue;
         }
@@ -805,7 +935,8 @@ fn match_one(
     // ただし歌手が極端に違い、かつ時間差も大きいものは別曲として棄却する。
     if title_sim >= 0.95 {
         // 歌手極端不一致＋時間差25秒超は冒頭の足切りで棄却済み。
-        // それ以内は表記違いとして通す（プレーン取りこぼし防止）。
+        // それ以内は表記違いとして通す（プレーン取りこぼし防止。
+        // 転生林檎/PinocchioP・22秒差プレーン採用が前提条件）。
         return true;
     }
     // 短い曲名は類似度が低く出やすいので、歌手がしっかり一致し
@@ -943,12 +1074,45 @@ fn lyrics_meta(title: &str, artist_in: &str, track_in: &str) -> (String, String)
     (artist, track)
 }
 
+/// 返却テキストの無害化。外部由来の歌詞・曲名に含まれるタグ様文字列
+/// （実体参照デコードで生まれたもの含む）・制御文字・双方向制御文字を
+/// 落とし、表示側が innerHTML 等へ入れても XSS 材料にならない形にする。
+/// "<3" のようなタグでない "<" は残す。
+fn sanitize_text(text: &str, multiline: bool, max_chars: usize) -> String {
+    static TAG_LIKE: OnceLock<Regex> = OnceLock::new();
+    let tag_like = TAG_LIKE.get_or_init(|| {
+        Regex::new(r"(?s)<!--.*?-->|<![^>]*>|<\?[^>]*>|</?[a-zA-Z][^>]*>").unwrap()
+    });
+    let no_tags = tag_like.replace_all(text, "");
+    no_tags
+        .chars()
+        .filter(|c| {
+            (!c.is_control() || (multiline && *c == '\n'))
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+        })
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_result(mut r: LyricsResult) -> LyricsResult {
+    r.plain = sanitize_text(&r.plain, true, 50_000);
+    r.track = sanitize_text(&r.track, false, 300);
+    r.artist = sanitize_text(&r.artist, false, 300);
+    r.provider = sanitize_text(&r.provider, false, 100);
+    for line in &mut r.lines {
+        line.text = sanitize_text(&line.text, false, 1_000);
+    }
+    r.lines.retain(|l| !l.text.trim().is_empty());
+    r
+}
+
 fn plain_result(text: &str, track: &str, artist: &str, provider: &str) -> Option<LyricsResult> {
     // ここでは unescape しない（呼び出し側で済んでいる。二重デコード防止）
-    let lines: Vec<&str> = text
+    let lines: Vec<String> = text
         .lines()
-        .map(|l| l.trim())
+        .map(|l| l.trim().chars().take(1_000).collect::<String>())
         .filter(|l| !l.is_empty() && !is_credit_line(l))
+        .take(500)
         .collect();
     let chars: usize = lines.iter().map(|l| l.chars().count()).sum();
     if lines.len() < 3 || chars < 60 {
@@ -956,7 +1120,7 @@ fn plain_result(text: &str, track: &str, artist: &str, provider: &str) -> Option
     }
     Some(LyricsResult {
         lines: Vec::new(),
-        plain: lines.join("\n"),
+        plain: lines.join("\n").chars().take(50_000).collect(),
         track: track.to_string(),
         artist: artist.to_string(),
         provider: provider.to_string(),
@@ -997,6 +1161,9 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
             b'/' | b'_' => Some(63),
             _ => None,
         }
+    }
+    if input.len() > 2_000_000 {
+        return None;
     }
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.len() % 4 == 1 {
@@ -1123,7 +1290,10 @@ async fn fetch_lrclib(ctx: Ctx) -> Option<LyricsResult> {
     let mut candidates: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut add = |items: Vec<Value>, candidates: &mut Vec<Value>| {
-        for c in items {
+        for c in items.into_iter().take(100) {
+            if candidates.len() >= 100 {
+                break;
+            }
             if !c.is_object() {
                 continue;
             }
@@ -1308,6 +1478,7 @@ async fn fetch_musixmatch(ctx: Ctx) -> Option<LyricsResult> {
                 .collect()
         })
         .unwrap_or_default();
+    tracks.truncate(50);
     tracks.retain(|t| jbool(t, "has_subtitles") || jbool(t, "has_lyrics"));
     tracks.retain(|t| {
         match_ok_dur(
@@ -1414,6 +1585,7 @@ async fn fetch_netease(ctx: Ctx) -> Option<LyricsResult> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    songs.truncate(50);
     songs.retain(|song| {
         match_ok_dur(
             &ctx,
@@ -1643,7 +1815,7 @@ async fn caption_sources(video_id: &str) -> Vec<CaptionSource> {
 
 fn parse_caption_items_impl(items: Vec<Value>) -> Vec<CaptionSource> {
     let mut sources = Vec::new();
-    for item in items {
+    for item in items.into_iter().take(200) {
         let lang = jstr(&item, "languageCode");
         if lang.is_empty() || lang == "live_chat" {
             continue;
@@ -1738,10 +1910,18 @@ pub async fn list_caption_tracks(track: &TrackInput) -> Vec<CaptionTrack> {
     let Some(video_id) = track.video_id.as_deref().filter(|v| !v.is_empty()) else {
         return Vec::new();
     };
-    caption_sources(video_id)
+    let sources = tokio::time::timeout(Duration::from_secs(15), caption_sources(video_id))
         .await
+        .unwrap_or_default();
+    sources
         .into_iter()
-        .map(|s| s.track)
+        .map(|s| {
+            let mut t = s.track;
+            t.name = sanitize_text(&t.name, false, 100);
+            t.lang = sanitize_text(&t.lang, false, 20);
+            t.id = sanitize_text(&t.id, false, 40);
+            t
+        })
         .collect()
 }
 
@@ -1823,7 +2003,8 @@ async fn fetch_captions(ctx: &Ctx, track_id: Option<&str>) -> Option<LyricsResul
     // sources は言語優先順にソート済み。指定時はそのトラック
     // （無ければ同言語の手動トラックで代替）。
     let ordered = select_caption_sources(&sources, track_id);
-    for source in ordered {
+    // 字幕トラックを無制限に開かない
+    for source in ordered.into_iter().take(4) {
         if source.base_url.is_empty()
             || !url_allowed(&source.base_url, &["youtube.com", "googlevideo.com"])
         {
@@ -1899,51 +2080,58 @@ async fn fetch_genius(ctx: Ctx) -> Option<LyricsResult> {
             }
         }
     }
+    hits.truncate(50);
     hits.retain(|h| match_ok(&ctx, &jstr(h, "title"), &jstr(h, "artist_names")));
     sort_by_score_desc(&mut hits, |h| {
         similarity(&ctx.track, &jstr(h, "title")) * 50.0
             + similarity(&ctx.artist, &jstr(h, "artist_names")) * 30.0
     });
-    let best = hits.first()?.clone();
-    let song_url = jstr(&best, "url");
-    if !url_allowed(&song_url, &["genius.com"]) {
-        return None;
-    }
-    let page = http_get(&song_url, &[]).await?;
-    static CONTAINER: OnceLock<Regex> = OnceLock::new();
-    static CONTAINER2: OnceLock<Regex> = OnceLock::new();
-    static BRACKET: OnceLock<Regex> = OnceLock::new();
-    let container = CONTAINER.get_or_init(|| {
-        Regex::new(r#"(?s)<div[^>]*data-lyrics-container="true"[^>]*>"#).unwrap()
-    });
-    let container2 = CONTAINER2.get_or_init(|| {
-        Regex::new(r#"(?s)<div[^>]*class="[^"]*Lyrics__Container[^"]*"[^>]*>"#).unwrap()
-    });
-    let bracket = BRACKET.get_or_init(|| Regex::new(r"\[[^\]]{1,60}\]").unwrap());
-    let mut parts: Vec<String> = extract_elements(&page, container, "div")
-        .iter()
-        .map(|inner| strip_tags(inner))
-        .collect();
-    if parts.is_empty() {
-        parts = extract_elements(&page, container2, "div")
+    for best in hits.iter().take(3) {
+        let song_url = jstr(best, "url");
+        if !url_allowed(&song_url, &["genius.com"]) {
+            continue;
+        }
+        let Some(page) = http_get(&song_url, &[]).await else {
+            continue;
+        };
+        static CONTAINER: OnceLock<Regex> = OnceLock::new();
+        static CONTAINER2: OnceLock<Regex> = OnceLock::new();
+        static BRACKET: OnceLock<Regex> = OnceLock::new();
+        let container = CONTAINER.get_or_init(|| {
+            Regex::new(r#"(?s)<div[^>]*data-lyrics-container="true"[^>]*>"#).unwrap()
+        });
+        let container2 = CONTAINER2.get_or_init(|| {
+            Regex::new(r#"(?s)<div[^>]*class="[^"]*Lyrics__Container[^"]*"[^>]*>"#).unwrap()
+        });
+        let bracket = BRACKET.get_or_init(|| Regex::new(r"\[[^\]]{1,60}\]").unwrap());
+        let mut parts: Vec<String> = extract_elements(&page, container, "div")
             .iter()
             .map(|inner| strip_tags(inner))
             .collect();
+        if parts.is_empty() {
+            parts = extract_elements(&page, container2, "div")
+                .iter()
+                .map(|inner| strip_tags(inner))
+                .collect();
+        }
+        let joined = parts.join("\n");
+        let text = bracket.replace_all(&joined, "");
+        let title = jstr(best, "title");
+        let artist = jstr(best, "artist_names");
+        if let Some(result) = plain_result(
+            &text,
+            if title.is_empty() { &ctx.track } else { &title },
+            if artist.is_empty() {
+                &ctx.artist
+            } else {
+                &artist
+            },
+            "Genius",
+        ) {
+            return Some(result);
+        }
     }
-    let joined = parts.join("\n");
-    let text = bracket.replace_all(&joined, "");
-    let title = jstr(&best, "title");
-    let artist = jstr(&best, "artist_names");
-    plain_result(
-        &text,
-        if title.is_empty() { &ctx.track } else { &title },
-        if artist.is_empty() {
-            &ctx.artist
-        } else {
-            &artist
-        },
-        "Genius",
-    )
+    None
 }
 
 // ===== AZLyrics =====
@@ -1967,7 +2155,7 @@ async fn fetch_azlyrics(ctx: Ctx) -> Option<LyricsResult> {
     // 検索結果のアンカーテキスト（"Artist - Title" 形式）で検証してから開く
     let mut candidates: Vec<(f64, String)> = Vec::new();
     let mut seen = HashSet::new();
-    for cap in link.captures_iter(&page) {
+    for cap in link.captures_iter(&page).take(200) {
         let url = cap[1].to_string();
         if !seen.insert(url.clone()) {
             continue;
@@ -2017,7 +2205,8 @@ async fn fetch_kugou(ctx: Ctx) -> Option<LyricsResult> {
         enc(&query)
     );
     let cand = http_json(&cand_url, &[]).await?;
-    let mut candidates: Vec<Value> = jarr(&cand, "candidates").to_vec();
+    let mut candidates: Vec<Value> =
+        jarr(&cand, "candidates").iter().take(50).cloned().collect();
     candidates.retain(|c| {
         // song フィールドは "曲名 歌手名" 連結形式のことがある
         // （match_ok_dur が分割・連結の両方を試す）。時間差25秒超も棄却。
@@ -2069,23 +2258,19 @@ async fn fetch_kugou(ctx: Ctx) -> Option<LyricsResult> {
 
 async fn fetch_qq(ctx: Ctx) -> Option<LyricsResult> {
     let query = ctx.query_track_artist();
-    let mut songs: Vec<Value> = Vec::new();
-    for _ in 0..2 {
-        let url = format!(
-            "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?format=json&key={}",
-            enc(&query)
-        );
-        if let Some(data) = http_json(&url, &[("Referer", "https://y.qq.com/")]).await {
-            songs = data
-                .pointer("/data/song/itemlist")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            if !songs.is_empty() {
-                break;
-            }
-        }
-    }
+    // 同じ検索を繰り返し送らない（外部送信の最小化）
+    let url = format!(
+        "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?format=json&key={}",
+        enc(&query)
+    );
+    let mut songs: Vec<Value> = match http_json(&url, &[("Referer", "https://y.qq.com/")]).await {
+        Some(data) => data
+            .pointer("/data/song/itemlist")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().take(50).cloned().collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     songs.retain(|s| match_ok(&ctx, &jstr(s, "name"), &jstr(s, "singer")));
     if songs.is_empty() {
         return None;
@@ -2148,7 +2333,7 @@ fn parse_kuwo_search(raw: &str) -> Vec<Value> {
     }
     let mut songs = Vec::new();
     // abslist の各オブジェクトらしき塊に分ける
-    for chunk in raw.split("},{") {
+    for chunk in raw.split("},{").take(50) {
         let name = field(chunk, "SONGNAME");
         if name.is_empty() {
             continue;
@@ -2219,6 +2404,7 @@ async fn fetch_kuwo(ctx: Ctx) -> Option<LyricsResult> {
             .unwrap_or(&[]);
         let lines: Vec<LyricLine> = lrclist
             .iter()
+            .take(2_000)
             .filter_map(|item| {
                 let text = jstr(item, "lineLyric").trim().to_string();
                 if text.is_empty() {
@@ -2285,9 +2471,10 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
         };
         let mut songs: Vec<(f64, &Value)> = jarr(&data, "items")
             .iter()
+            .take(50)
             .map(|song| {
                 let mut names = vec![jstr(song, "name")];
-                for n in jarr(song, "names") {
+                for n in jarr(song, "names").iter().take(20) {
                     names.push(jstr(n, "value"));
                 }
                 let best_sim = names
@@ -2302,6 +2489,7 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
             // 歌手確認（Artists が取れている場合）
             let artist_names: Vec<String> = jarr(song, "artists")
                 .iter()
+                .take(20)
                 .flat_map(|a| {
                     [
                         jstr(a, "name"),
@@ -2316,7 +2504,7 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
             // 名前（別名含む）×歌手のどれかの組が match_ok 相当を通ること。
             // lengthSeconds が分かれば時間差25秒超も棄却する。
             let mut names = vec![jstr(song, "name")];
-            for n in jarr(song, "names") {
+            for n in jarr(song, "names").iter().take(20) {
                 names.push(jstr(n, "value"));
             }
             let cand_duration = Some(jf64(song, "lengthSeconds"));
@@ -2336,7 +2524,8 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
                 .iter()
                 .map(|n| similarity(&ctx.artist, n))
                 .fold(0.0f64, f64::max);
-            let mut lyrics: Vec<&Value> = jarr(song, "lyrics").iter().collect();
+            let mut lyrics: Vec<&Value> =
+                jarr(song, "lyrics").iter().take(20).collect();
             lyrics.sort_by_key(|ly| {
                 (
                     if jstr(ly, "translationType") == "Original" {
@@ -2382,7 +2571,7 @@ fn validated_links(
 ) -> Vec<String> {
     let mut candidates: Vec<(f64, String)> = Vec::new();
     let mut seen = HashSet::new();
-    for cap in link_re.captures_iter(page) {
+    for cap in link_re.captures_iter(page).take(200) {
         let href = cap[1].to_string();
         if !seen.insert(href.clone()) {
             continue;
@@ -2491,6 +2680,9 @@ fn cookie_header(cookies: &[(String, String)]) -> String {
 
 fn merge_cookies(jar: &mut Vec<(String, String)>, new: Vec<(String, String)>) {
     for (name, value) in new {
+        if jar.len() >= 20 && !jar.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
         if let Some(existing) = jar.iter_mut().find(|(n, _)| *n == name) {
             existing.1 = value;
         } else {
@@ -2519,7 +2711,7 @@ async fn fetch_petitlyrics(ctx: Ctx) -> Option<LyricsResult> {
     // IDとアンカーテキストで検証
     let mut candidates: Vec<(f64, String)> = Vec::new();
     let mut seen = HashSet::new();
-    for cap in link.captures_iter(&search.body) {
+    for cap in link.captures_iter(&search.body).take(200) {
         let id = cap[1].to_string();
         if !seen.insert(id.clone()) {
             continue;
@@ -2566,6 +2758,7 @@ async fn fetch_petitlyrics(ctx: Ctx) -> Option<LyricsResult> {
             };
             let lines: Vec<String> = items
                 .iter()
+                .take(500)
                 .map(|item| {
                     let encoded = jstr(item, "lyrics");
                     match base64_decode(&encoded) {
@@ -2606,7 +2799,7 @@ async fn fetch_vagalume(ctx: Ctx) -> Option<LyricsResult> {
     if art_name.is_empty() {
         return None;
     }
-    for mus in jarr(&data, "mus") {
+    for mus in jarr(&data, "mus").iter().take(20) {
         let name = jstr(mus, "name");
         if name.is_empty() || !match_ok(&ctx, &name, art_name) {
             continue;
@@ -2664,6 +2857,7 @@ async fn fetch_description(ctx: Ctx) -> Option<LyricsResult> {
         TIMESTAMP.get_or_init(|| Regex::new(r"^\d{1,2}:\d{2}(:\d{2})?\b").unwrap());
     let raw_lines: Vec<&str> = description
         .lines()
+        .take(1_000)
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect();
@@ -2797,8 +2991,15 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
 
     // --- 第1段階 ---
     let mut set = tokio::task::JoinSet::new();
-    for (priority, _id, _name, func) in tier1 {
-        let ctx = ctx.clone();
+    for (priority, id, _name, func) in tier1 {
+        let mut ctx = ctx.clone();
+        // 使わない情報は持ち回らない（概要欄はローカル取得専用、動画IDは字幕専用）
+        if id != "description" {
+            ctx.description = None;
+        }
+        if id != "captions-auto" {
+            ctx.video_id = None;
+        }
         set.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(12), func(ctx))
                 .await
@@ -2854,8 +3055,14 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
         Some(tier2_started)
     };
     let mut set = tokio::task::JoinSet::new();
-    for (priority, _id, _name, func) in tier2 {
-        let ctx = ctx.clone();
+    for (priority, id, _name, func) in tier2 {
+        let mut ctx = ctx.clone();
+        if id != "description" {
+            ctx.description = None;
+        }
+        if id != "captions-auto" {
+            ctx.video_id = None;
+        }
         set.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(12), func(ctx))
                 .await
@@ -2926,26 +3133,35 @@ pub async fn fetch_lyrics(track: &TrackInput, source: &str) -> Option<LyricsResu
         if !valid {
             return None;
         }
+        let mut ctx = ctx.clone();
+        ctx.description = None;
         if let Ok(Some(result)) = tokio::time::timeout(
             Duration::from_secs(20),
             fetch_captions(&ctx, Some(caption_id)),
         )
         .await
         {
-            return Some(result);
+            return Some(sanitize_result(result));
         }
         return None;
     }
     if source != "auto" && !source.is_empty() {
         let found = providers().into_iter().find(|(id, _, _)| *id == source);
         match found {
-            Some((_id, _name, func)) => {
+            Some((id, _name, func)) => {
+                let mut ctx = ctx.clone();
+                if id != "description" {
+                    ctx.description = None;
+                }
+                if id != "captions-auto" {
+                    ctx.video_id = None;
+                }
                 // 指定ソース経路にも全体タイムアウト。
                 // 失敗しても他ソースへ落とさない（切替が効かない原因になるため）。
                 if let Ok(Some(result)) =
-                    tokio::time::timeout(Duration::from_secs(20), func(ctx.clone())).await
+                    tokio::time::timeout(Duration::from_secs(20), func(ctx)).await
                 {
-                    return Some(result);
+                    return Some(sanitize_result(result));
                 }
                 return None;
             }
@@ -2953,7 +3169,7 @@ pub async fn fetch_lyrics(track: &TrackInput, source: &str) -> Option<LyricsResu
             None => return None,
         }
     }
-    fetch_all(&ctx).await
+    fetch_all(&ctx).await.map(sanitize_result)
 }
 
 #[cfg(test)]
@@ -3202,5 +3418,64 @@ mod tests {
         let selected_auto = select_caption_sources(&sources, Some("auto:en-orig"));
         assert_eq!(selected_auto[0].track.id, "manual:en");
         assert!(select_caption_sources(&sources, Some("manual:ko")).is_empty());
+    }
+
+    #[test]
+    fn url_allowed_parser_bypasses_blocked() {
+        // バックスラッシュでパーサと文字列判定がずれる形
+        assert!(!url_allowed(r"https://evil.example\@genius.com/", &["genius.com"]));
+        assert!(!url_allowed("https://user@genius.com/x", &["genius.com"]));
+        assert!(!url_allowed("https://genius.com:8443/x", &["genius.com"]));
+        assert!(url_allowed("https://genius.com:443/x", &["genius.com"]));
+        assert!(!validate_outgoing_url("https://evil.example/x"));
+        assert!(!validate_outgoing_url("http://genius.com/x"));
+        assert!(validate_outgoing_url("https://genius.com/x"));
+        assert!(validate_outgoing_url("https://apic-desktop.musixmatch.com/ws/1.1/x"));
+        assert!(!validate_outgoing_url("https://musixmatch.com.evil.example/x"));
+    }
+
+    #[test]
+    fn sanitize_and_strip_tags_remove_xss_material() {
+        let html = "<div><script>alert(1)</script><style>x{}</style>hello &lt;img src=x onerror=alert(1)&gt;<br>world</div>";
+        let text = strip_tags(html);
+        assert!(!text.contains("alert(1)</script>"));
+        assert!(!text.contains("<script"));
+        let clean = sanitize_text(&text, true, 10_000);
+        assert!(!clean.contains("<img"), "{clean}");
+        assert!(clean.contains("hello"));
+        assert_eq!(sanitize_text("a <3 b\u{202e}c\u{0}d", false, 100), "a <3 bcd");
+        assert_eq!(
+            sanitize_text("<i>word</i> <!-- c -->end", false, 100),
+            "word end"
+        );
+    }
+
+    #[test]
+    fn lrc_timestamp_flood_capped() {
+        let mut lrc = String::new();
+        for i in 0..1_000 {
+            lrc.push_str(&format!("[00:{:02}.00]", i % 60));
+        }
+        lrc.push_str("body");
+        let lines = parse_lrc(&lrc);
+        assert!(lines.len() <= 16);
+    }
+
+    #[test]
+    fn input_caps_applied() {
+        let input = TrackInput {
+            title: "あ".repeat(1_000),
+            artist: "b".repeat(1_000),
+            track: "c".repeat(1_000),
+            duration: 100.0,
+            video_id: Some("not valid!!".to_string()),
+            description: Some("d".repeat(100_000)),
+        };
+        let ctx = Ctx::from_input(&input);
+        assert!(ctx.title.chars().count() <= 300);
+        assert!(ctx.artist.chars().count() <= 300);
+        assert!(ctx.track.chars().count() <= 300);
+        assert!(ctx.video_id.is_none());
+        assert!(ctx.description.unwrap().chars().count() <= 20_000);
     }
 }

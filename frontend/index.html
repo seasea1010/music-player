@@ -1202,6 +1202,47 @@ let searchHistory=[], pinnedKeys=[], playLog=[], offlineOnly=false, radioOn=fals
 let suppressUnloadSave=false, sleepTimerId=null, sleepTickId=null, lastPosForStats=null;
 let stateReady=false, stateLoadFailed=false, stateDataLoaded=false, relatedForUid=null, pendingRestore=null;
 let fadeInUid=null, fadeInAt=0, lastErrorAt=0, shuffleOverride=null;
+/* 位置ジャンプ防止: src世代・手動シーク・自動スキップの保持状態 */
+let srcGeneration=0, audioUid=null, manualSeekAt=0;
+let sponsorVideoId=null, sponsorManualHold=null;
+let abHold=false, endFadeActive=false, fadeOutPending=false;
+let cacheSwitchUid=null, silenceStartT=0, silenceLastT=-1, silenceCooldownUntil=0;
+function noteManualSeek(pos){
+  manualSeekAt=Date.now(); silenceSince=0; silenceStartT=0;
+  pendingRestore=null;
+  // 手動で入ったSponsor区間からは弾き出さない（区間を出たら解除）
+  sponsorManualHold=null;
+  if(typeof pos==='number'&&isFinite(pos)){
+    for(const sg of sponsorSegs)
+      if(pos>=sg.start&&pos<sg.end){ sponsorManualHold={start:sg.start,end:sg.end}; break; }
+    // Bより先へ手動シークしたらA-Bで引き戻さない（Bより前に戻れば再開）
+    if(abB!==null) abHold=pos>=abB;
+  }
+  // シークしたら終盤フェード／保留中の次曲遷移は取り消して音量を戻す
+  if(endFadeActive||fadeOutPending){
+    fadeToken++; endFadeActive=false; fadeOutPending=false;
+    fadeInUid=null; endFadeUid=null; applyVolume();
+  }
+}
+/* src差し替え直後の位置復元。loadedmetadataを必ず待ち、
+   世代・曲・手動シーク・再生開始済みを全部確認してから一度だけ適用する */
+function armSeekRestore(uid,pos){
+  if(!(pos>0)) return;
+  const gen=srcGeneration, seekAtArm=manualSeekAt;
+  audio.addEventListener('loadedmetadata',function once(){
+    audio.removeEventListener('loadedmetadata',once);
+    if(gen!==srcGeneration) return;               // 別のsrcに変わった
+    if(!current()||current().uid!==uid) return;  // 別の曲になった
+    if(manualSeekAt!==seekAtArm) return;          // 自分でシーク済み
+    if(!audio.paused&&audio.currentTime>2.5) return; // もう聴き始めている
+    const d=audio.duration;
+    const target=(d&&isFinite(d))?Math.min(pos,Math.max(0,d-0.5)):pos;
+    if(Math.abs((audio.currentTime||0)-target)>0.75){
+      try{ audio.currentTime=target; }catch(e){}
+    }
+    if(pendingRestore&&pendingRestore.uid===uid) pendingRestore=null;
+  });
+}
 const EQ_FREQS = [31,62,125,250,500,1000,2000,4000,8000,16000];
 const EQ_PRESETS = {
   flat:[0,0,0,0,0,0,0,0,0,0],
@@ -1477,7 +1518,8 @@ function snapshot(){
     playCounts, totalSeconds, repeatMode, shuffleOn, speed, eqMode, eqBands, outputDevice,
     searchHistory, pinnedKeys, playLog:playLog.slice(-500),
     volume, muted, fadeSec, lyricsSource, lyricsOffset,
-    pos: audio.currentTime||0, posUid:current()?current().uid:null,
+    pos:(audioUid&&current()&&audioUid===current().uid)?(audio.currentTime||0):0,
+    posUid:(audioUid&&current()&&audioUid===current().uid)?audioUid:null,
     settings:{normalize:$('optNormalize').checked, sponsor:$('optSponsor').checked,
       spatial:$('optSpatial').checked, spatialStrength:+$('spatialStrength').value,
       silence:$('optSilence').checked, visualizer:$('optVisualizer').checked,
@@ -1650,16 +1692,12 @@ async function loadState(){
   if(cur&&(cur.file||cur.video_id)){
     // ローカルファイルでもストリーム曲でも前回位置を復元する（再生はしない）
     const restoreUid=cur.uid;
+    srcGeneration++; audioUid=restoreUid;
     audio.src=cur.file?mediaUrl(cur):streamUrl(cur);
+    if(pendingRestore&&pendingRestore.uid===restoreUid)
+      armSeekRestore(restoreUid,pendingRestore.pos);
     audio.addEventListener('loadedmetadata',function once(){
       audio.removeEventListener('loadedmetadata',once);
-      if(pendingRestore&&pendingRestore.uid===restoreUid
-         &&current()&&current().uid===restoreUid
-         &&(audio.paused||audio.currentTime<pendingRestore.pos-2)){
-        try{ audio.currentTime=Math.min(pendingRestore.pos,
-          Math.max(0,(audio.duration||pendingRestore.pos)-0.5)); }catch(e){}
-        pendingRestore=null;
-      }
       renderNow();
     });
   }
@@ -1714,7 +1752,12 @@ function applyEq(){ const v=currentEq();
 function applyVolume(){
   const trim=(DEVICE_PROFILES[outputDevice]||DEVICE_PROFILES.flat).trim||0;
   const v=muted?0:(volume/100)*Math.pow(10,trim/20);
-  if(gainNode) gainNode.gain.value=v; else audio.volume=Math.min(1,v);
+  // 一時停止/停止中は出力を完全に切る。空間処理の残響テールや
+  // ナイトコア時のバッファが止めた後に繰り返し聞こえるのを防ぐ。
+  if(gainNode){
+    gainNode.gain.cancelScheduledValues(actx?actx.currentTime:0);
+    gainNode.gain.value=audio.paused?0:v;
+  }else audio.volume=audio.paused?0:Math.min(1,v);
   $('volumeLabel').textContent=volume+'%';
   $('muteBtn').classList.toggle('on',muted);
   $('muteBtn').setAttribute('aria-pressed',muted?'true':'false');
@@ -1778,26 +1821,53 @@ function mediaUrl(t){ return '/media/'+encodeURIComponent(t.area||'cache')+'/'+e
 function streamUrl(t){ return '/api/stream?video_id='+encodeURIComponent(t.video_id)
   +(API_TOKEN?'&token='+encodeURIComponent(API_TOKEN):''); }
 function switchToCacheWhenReady(t,uid){
+  if(cacheSwitchUid===uid) return; // 同じ曲への二重仕掛け防止
+  cacheSwitchUid=uid;
   prepareTrack(t).then(prepared=>{
+    if(cacheSwitchUid===uid) cacheSwitchUid=null;
     const cur=current();
     if(!cur||cur.uid!==uid||!prepared.file) return;
     if(!audio.src.includes('/api/stream')) return;
-    const pos=audio.currentTime||0;
+    const pos=(pendingRestore&&pendingRestore.uid===uid&&pendingRestore.pos>0)
+      ?pendingRestore.pos:(audio.currentTime||0);
+    const dur=audio.duration||prepared.duration||0;
+    // 曲末・終了済みなら切り替えない（endedの二重発火で次曲まで飛ぶのを防ぐ）。
+    // ファイル情報だけ同期して、次回再生からキャッシュを使う
+    if(audio.ended||(dur&&isFinite(dur)&&dur-pos<1.5)){
+      const idx0=queue.findIndex(x=>x.uid===uid);
+      if(idx0>=0) queue[idx0]=Object.assign({},prepared,{uid});
+      syncTrackFile(Object.assign({},prepared,{uid}));
+      return;
+    }
+    const wasPlaying=!audio.paused&&userPlayIntent;
+    const seekAtSwap=manualSeekAt;
     const idx=queue.findIndex(x=>x.uid===uid);
     if(idx>=0) queue[idx]=Object.assign({},prepared,{uid});
     syncTrackFile(Object.assign({},prepared,{uid}));
+    if(pos>3) pendingRestore={uid,pos};
+    const gen=++srcGeneration; audioUid=uid;
     audio.src=mediaUrl(prepared);
     applySpeed();
-    const restore=()=>{
-      applySpeed();
+    // readyStateが残っていても即シークしない（メタデータ前のシークは
+    // 環境によって捨てられ、頭から再生＝位置ジャンプになる）。
+    // 必ずこのsrcのloadedmetadataを待ってから一度だけ戻す
+    audio.addEventListener('loadedmetadata',function once(){
+      audio.removeEventListener('loadedmetadata',once);
+      if(gen!==srcGeneration) return;
       const cur2=current(); if(!cur2||cur2.uid!==uid) return;
-      try{ audio.currentTime=Math.max(pos,audio.currentTime||0); }catch(e){}
-      if(userPlayIntent&&audio.paused) audio.play().catch(()=>{});
-    };
-    if(audio.readyState>=1) restore();
-    else audio.addEventListener('loadedmetadata',restore,{once:true});
+      applySpeed();
+      if(manualSeekAt===seekAtSwap){
+        const d=audio.duration;
+        const target=(d&&isFinite(d))?Math.min(pos,Math.max(0,d-0.5)):pos;
+        if(Math.abs((audio.currentTime||0)-target)>0.75){
+          try{ audio.currentTime=target; }catch(e){}
+        }
+      }
+      if(pendingRestore&&pendingRestore.uid===uid) pendingRestore=null;
+      if(wasPlaying&&userPlayIntent&&audio.paused) audio.play().catch(()=>{});
+    });
     renderAll(); saveState();
-  }).catch(()=>{ /* ストリーム再生を続ける */ });
+  }).catch(()=>{ if(cacheSwitchUid===uid) cacheSwitchUid=null; /* ストリーム再生を続ける */ });
 }
 function withUid(t,fresh){
   const n=normalizeTrack(t,!!fresh);
@@ -1988,16 +2058,27 @@ function nextCandidateIndex(fromIdx, manual, forFailure, peek){
 }
 function refreshSponsor(force){
   const t=current();
-  if(!$('optSponsor').checked){ sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null; return; }
-  if(!t||!t.video_id){ sponsorSegs=[]; sponsorUid=t?t.uid:null; return; }
-  if(!force && sponsorFetchedUid===t.uid) return;
-  const uidAtFetch=t.uid;
-  sponsorUid=uidAtFetch; sponsorFetchedUid=uidAtFetch; sponsorSegs=[];
+  if(!$('optSponsor').checked){ sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null; sponsorVideoId=null; return; }
+  if(!t||!t.video_id){ sponsorSegs=[]; sponsorUid=t?t.uid:null; sponsorVideoId=null; return; }
+  if(!force && sponsorFetchedUid===t.uid && sponsorVideoId===t.video_id) return;
+  const uidAtFetch=t.uid, vidAtFetch=t.video_id;
+  sponsorUid=uidAtFetch; sponsorFetchedUid=uidAtFetch; sponsorVideoId=vidAtFetch; sponsorSegs=[];
   api('/api/sponsorblock',{video_id:t.video_id}).then(d=>{
-    // 取得中に曲が変わっていたら捨てる（uid照合）
-    if(sponsorUid===uidAtFetch && current() && current().uid===uidAtFetch
-       && $('optSponsor').checked)
-      sponsorSegs=(Array.isArray(d.segments)?d.segments:[]).filter(x=>x&&isFinite(x.start)&&isFinite(x.end)&&x.end>x.start).map(x=>({start:+x.start,end:+x.end}));
+    // 取得中に曲が変わっていたら捨てる（uid＋video_id照合）
+    if(sponsorUid===uidAtFetch && sponsorVideoId===vidAtFetch
+       && current() && current().uid===uidAtFetch && current().video_id===vidAtFetch
+       && $('optSponsor').checked){
+      const raw=(Array.isArray(d.segments)?d.segments:[])
+        .filter(x=>x&&isFinite(x.start)&&isFinite(x.end)&&x.end>x.start&&x.end>0)
+        .map(x=>({start:Math.max(0,+x.start),end:+x.end}))
+        .sort((a,b)=>a.start-b.start);
+      sponsorSegs=[];
+      for(const sg of raw){
+        const last=sponsorSegs[sponsorSegs.length-1];
+        if(last&&sg.start<=last.end) last.end=Math.max(last.end,sg.end);
+        else sponsorSegs.push(sg);
+      }
+    }
   }).catch(()=>{ if(sponsorFetchedUid===uidAtFetch) sponsorFetchedUid=null; });
 }
 function countPlay(t){
@@ -2061,27 +2142,30 @@ async function playAt(index, opts){
   if(prevUid!==targetUid){
     // 前の曲の関連曲・字幕・Sponsor区間を新しい曲へ持ち越さない
     relatedTracks=[]; relatedForUid=null; captionTracks=[];
-    sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null;
+    sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null; sponsorVideoId=null;
+    sponsorManualHold=null;
+  }else if(sponsorVideoId&&t.video_id&&sponsorVideoId!==t.video_id){
+    // 同じuidでも実体が別動画に差し替わっていたら区間を捨てる
+    sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null; sponsorVideoId=null;
+    sponsorManualHold=null;
   }
+  // 復元位置は起動直後の対象曲専用。別の曲を再生したら捨てる
+  if(pendingRestore&&pendingRestore.uid!==targetUid) pendingRestore=null;
   syncTrackFile(t);
   if(prevUid && prevUid!==targetUid && !opts.fromHistory){
     playHistory.push(prevUid);
     if(playHistory.length>100) playHistory=playHistory.slice(-100);
   }
   if(shuffleOn) syncShuffleOrder();
-  abA=abB=null; updateAB();
-  silenceSince=0; silenceToastUid=null; endedAtQueueEnd=false;
+  abA=abB=null; abHold=false; updateAB();
+  silenceSince=0; silenceStartT=0; silenceToastUid=null; endedAtQueueEnd=false;
+  endFadeUid=null; endFadeActive=false;
+  srcGeneration++; audioUid=targetUid;
   audio.src=t.file?mediaUrl(t):streamUrl(t);
   if(!t.file&&t.video_id) switchToCacheWhenReady(t,targetUid);
   if(opts.keepPos&&pendingRestore&&pendingRestore.uid===targetUid){
-    const pos=pendingRestore.pos; pendingRestore=null;
-    const seekRestore=()=>{
-      if(!current()||current().uid!==targetUid) return;
-      try{ audio.currentTime=Math.min(pos,Math.max(0,(audio.duration||pos)-0.5)); }catch(e){}
-    };
-    if(audio.readyState>=1) seekRestore();
-    else audio.addEventListener('loadedmetadata',seekRestore,{once:true});
-  }else if(!opts.keepPos){ audio.currentTime=0; if(pendingRestore&&pendingRestore.uid===targetUid) pendingRestore=null; }
+    armSeekRestore(targetUid,pendingRestore.pos);
+  }else if(!opts.keepPos){ if(pendingRestore&&pendingRestore.uid===targetUid) pendingRestore=null; }
   applySpeed();
   // クロスフェード中は無音から始めて、再生成功後にフェードイン
   const doFadeIn=!!fadeInUid&&(fadeInUid===targetUid||fadeInUid==='__next__')
@@ -2196,7 +2280,7 @@ function addTrack(t,mode){
 function togglePlay(){ audio.paused?resumeTrack():pauseTrack(); }
 function pauseTrack(){
   if(!queue.length){ toast('曲を選択してください'); return; }
-  fadeToken++; fadeInToken=0; fadeInUid=null; playRequest++; userPlayIntent=false; silenceSince=0;
+  fadeToken++; fadeInToken=0; fadeInUid=null; fadeOutPending=false; endFadeActive=false; endFadeUid=null; playRequest++; userPlayIntent=false; silenceSince=0; silenceStartT=0;
   setStatus('');
   audio.pause(); applyVolume(); renderNow(); saveState();
 }
@@ -2217,6 +2301,15 @@ async function resumeTrack(){
   if(!audio.src) return playAt(currentIndex,{manual:true,keepPos:true});
   // 起動時復元したストリーム曲は、再生開始時にキャッシュ切替も仕掛ける
   const cur=current();
+  // 復元位置は再生を始める前に当てる（聴き始めてから飛ばないように）
+  if(cur&&pendingRestore&&pendingRestore.uid===cur.uid&&audio.readyState>=1){
+    const d=audio.duration;
+    const target=(d&&isFinite(d))?Math.min(pendingRestore.pos,Math.max(0,d-0.5)):pendingRestore.pos;
+    if(Math.abs((audio.currentTime||0)-target)>0.75){
+      try{ audio.currentTime=target; }catch(e){}
+    }
+    pendingRestore=null;
+  }
   if(cur&&!cur.file&&cur.video_id&&audio.src.includes('/api/stream'))
     switchToCacheWhenReady(cur,cur.uid);
   userPlayIntent=true;
@@ -2226,9 +2319,9 @@ async function resumeTrack(){
 }
 function stopTrack(){
   if(!current()&&!queue.length){ toast('曲を選択してください'); return; }
-  fadeToken++; fadeInToken=0; fadeInUid=null; playRequest++; userPlayIntent=false; silenceSince=0;
+  fadeToken++; fadeInToken=0; fadeInUid=null; fadeOutPending=false; endFadeActive=false; endFadeUid=null; playRequest++; userPlayIntent=false; silenceSince=0; silenceStartT=0;
   setStatus('');
-  endedAtQueueEnd=false;
+  endedAtQueueEnd=false; pendingRestore=null;
   audio.pause(); audio.currentTime=0; applyVolume(); renderNow(); saveState();
 }
 async function nextTrack(manual){
@@ -2268,7 +2361,7 @@ async function nextTrack(manual){
 }
 async function previousTrack(){
   if(!queue.length){ toast('キューに曲がありません'); return; }
-  if(audio.currentTime>3){ audio.currentTime=0; silenceSince=0; endedAtQueueEnd=false; renderProgress(); return; }
+  if(audio.currentTime>3){ pendingRestore=null; audio.currentTime=0; silenceSince=0; silenceStartT=0; endedAtQueueEnd=false; renderProgress(); return; }
   // 再生履歴スタックから前の曲へ（シャッフルでも実際に聴いた順に戻る）
   while(playHistory.length){
     const uidPrev=playHistory.pop();
@@ -2283,16 +2376,18 @@ async function previousTrack(){
   else { audio.currentTime=0; endedAtQueueEnd=false; renderProgress(); }
 }
 function fadeOutIn(fn,targetUid){
-  const token=++fadeToken;
+  const token=++fadeToken; endFadeActive=false;
   ensureAudioGraph();
   if(!effectiveFadeSec()||audio.paused||!gainNode){
-    fadeInToken=0; fadeInUid=null; fn(); return; }
+    fadeInToken=0; fadeInUid=null; fadeOutPending=false; fn(); return; }
+  fadeOutPending=true;
   const startVol=gainNode.gain.value, t0=performance.now();
   (function step(){
-    if(token!==fadeToken) return; // 連打・一時停止で古いフェードを無効化
-    if(audio.paused&&!audio.ended){ applyVolume(); return; }
+    if(token!==fadeToken) return; // 連打・一時停止・手動シークで古いフェードを無効化
+    if(audio.paused&&!audio.ended){ fadeOutPending=false; applyVolume(); return; }
     const p=(performance.now()-t0)/(effectiveFadeSec()*500);
     if(p>=1){
+      fadeOutPending=false;
       gainNode.gain.value=0;
       fadeInUid=targetUid||'__next__'; fadeInAt=Date.now(); // 対象曲のuidに紐付け
       fn();
@@ -2304,8 +2399,8 @@ function fadeOutIn(fn,targetUid){
 }
 audio.addEventListener('ended',()=>{
   // A-Bリピート中は曲末でもendedに負けずAへ戻る
-  if(abA!==null&&abB!==null){
-    audio.currentTime=abA; silenceSince=0;
+  if(abA!==null&&abB!==null&&!abHold){
+    audio.currentTime=abA; silenceSince=0; silenceStartT=0;
     audio.play().catch(()=>{});
     return;
   }
@@ -2319,23 +2414,29 @@ let endFadeUid=null;
 audio.addEventListener('timeupdate',()=>{
   renderProgress(); updateLyricsHighlight();
   const fs=effectiveFadeSec(), d=audio.duration||0, endFadeTrack=current();
-  if(fs&&d&&endFadeTrack&&!audio.paused&&repeatMode!=='one'){
+  if(fs&&d&&endFadeTrack&&!audio.paused&&repeatMode!=='one'&&abB===null){
     const remain=d-audio.currentTime;
-    if(remain<=fs/2&&remain>0&&endFadeUid!==endFadeTrack.uid){
+    if(remain<=fs/2&&remain>0&&endFadeUid!==endFadeTrack.uid&&!audio.seeking&&!fadeOutPending){
       endFadeUid=endFadeTrack.uid; ensureAudioGraph();
       if(gainNode){
+        endFadeActive=true;
         const startVol=gainNode.gain.value, t0=performance.now();
-        const token=++fadeToken;
+        const token=++fadeToken, fadeUid=endFadeTrack.uid;
         (function step(){
-          if(token!==fadeToken||audio.paused) return;
+          if(token!==fadeToken) return;
+          // 巻き戻し・曲変更・一時停止したらフェードをやめて音量を戻す
+          if(audio.paused||!current()||current().uid!==fadeUid
+             ||(audio.duration&&audio.duration-audio.currentTime>fs)){
+            endFadeActive=false; endFadeUid=null; applyVolume(); return;
+          }
           const p=(performance.now()-t0)/(fs*500);
-          if(p>=1){ gainNode.gain.value=0; return; }
+          if(p>=1){ endFadeActive=false; gainNode.gain.value=0; return; }
           gainNode.gain.value=startVol*Math.cos(p*Math.PI/2);
           requestAnimationFrame(step);
         })();
       }
     }
-    if(remain>fs) endFadeUid=null;
+    if(remain>fs&&endFadeUid===endFadeTrack.uid&&!endFadeActive) endFadeUid=null;
   }
   const t=audio.currentTime;
   if(!audio.paused&&lastPosForStats!==null&&$('optHistory').checked){
@@ -2352,26 +2453,57 @@ audio.addEventListener('timeupdate',()=>{
      &&audio.duration-t<=45&&prefetch45Uid!==curT.uid){
     prefetch45Uid=curT.uid; prefetchNext();
   }
-  if(abA!==null&&abB!==null&&t>=abB){ audio.currentTime=abA; silenceSince=0; }
-  for(const s of sponsorSegs){
-    if(t>=s.start&&t<s.end-0.3){ audio.currentTime=s.end; toast('SponsorBlockでスキップしました'); break; }
+  const autoSkipOk=!audio.paused&&!audio.seeking&&!seekDragging;
+  if(abHold&&abB!==null&&t<abB) abHold=false;
+  if(autoSkipOk&&abA!==null&&abB!==null&&!abHold&&t>=abB){
+    audio.currentTime=abA; silenceSince=0; silenceStartT=0;
+  }else if(autoSkipOk&&$('optSponsor').checked&&sponsorUid
+      &&current()&&sponsorUid===current().uid){
+    // 前の曲の区間・手動で入った区間では跳ばない。区間末が曲末以降なら
+    // seekでendedを起こさず、そのまま終わらせる
+    if(sponsorManualHold&&(t<sponsorManualHold.start||t>=sponsorManualHold.end))
+      sponsorManualHold=null;
+    for(const sg of sponsorSegs){
+      if(t>=sg.start&&t<sg.end-0.3){
+        if(sponsorManualHold&&t>=sponsorManualHold.start&&t<sponsorManualHold.end) break;
+        const dur2=audio.duration;
+        const target=(dur2&&isFinite(dur2))?Math.min(sg.end,Math.max(0,dur2-0.25)):sg.end;
+        if(target>t+0.3){
+          audio.currentTime=target; silenceSince=0; silenceStartT=0;
+          if(abB!==null&&target>=abB) abHold=true; // A-Bと往復しない
+          toast('SponsorBlockでスキップしました');
+        }
+        break;
+      }
+    }
   }
-  if($('optSilence').checked&&analyser&&!audio.paused&&t>10){
+  if($('optSilence').checked&&analyser&&autoSkipOk&&t>10
+     &&audio.readyState>=3&&(!actx||actx.state==='running')
+     &&Date.now()>=silenceCooldownUntil
+     &&(!audio.duration||audio.duration-t>15)){
     if(!silenceBuf||silenceBuf.length!==analyser.fftSize)
       silenceBuf=new Uint8Array(analyser.fftSize);
     const data=silenceBuf;
     analyser.getByteTimeDomainData(data);
     let sum=0; for(const v of data) sum+=(v-128)*(v-128);
     const rms=Math.sqrt(sum/data.length);
-    if(rms<1.5){ if(!silenceSince) silenceSince=Date.now();
-      else if(Date.now()-silenceSince>4000){
-        audio.currentTime=Math.min(t+5,Math.max(t,(audio.duration||t+5)-1));
-        silenceSince=0;
+    // 位置が実際に進みながら無音が続いたときだけ。バッファリング・
+    // ストール中は位置が止まるので、そこで+5秒ずつ飛ばさない
+    if(rms<1.0){
+      if(!silenceSince||t<=silenceLastT+0.05){
+        silenceSince=Date.now(); silenceStartT=t;
+      }else if(Date.now()-silenceSince>4000&&t-silenceStartT>3.5){
+        const target=Math.min(t+5,Math.max(t,(audio.duration||t+5)-1));
+        audio.currentTime=target;
+        silenceSince=0; silenceStartT=0;
+        silenceCooldownUntil=Date.now()+8000; // 連続スキップ防止
+        if(abB!==null&&target>=abB) abHold=true;
         const cur=current();
         if(cur&&silenceToastUid!==cur.uid){ silenceToastUid=cur.uid; toast('無音部分をスキップしました'); }
       }
-    }else silenceSince=0;
-  }
+    }else{ silenceSince=0; silenceStartT=0; }
+  }else if(!autoSkipOk||audio.readyState<3||Date.now()<silenceCooldownUntil){ silenceSince=0; silenceStartT=0; }
+  silenceLastT=t;
 
   if(Math.abs(t-lastSavedPos)>=5) saveState();
 });
@@ -2389,6 +2521,10 @@ audio.addEventListener('error',()=>{
   if(key===lastErrorKey&&Date.now()-lastErrorAt<3000) return;
   lastErrorKey=key; lastErrorAt=Date.now();
   // ストリーム失敗時はダウンロード完了を待ってキャッシュ再生へ
+  const errPos=audio.currentTime||0;
+  const errDur=audio.duration||t.duration||0;
+  const keepErrPos=(errPos>3&&!(errDur&&isFinite(errDur)&&errDur-errPos<2))
+    ||!!(pendingRestore&&pendingRestore.uid===t.uid);
   if(!t.file&&t.video_id&&audio.src.includes('/api/stream')&&!t._streamRetried){
     t._streamRetried=true; setStatus('取得中… '+t.title);
     prepareTrack(t).then(prepared=>{
@@ -2396,14 +2532,18 @@ audio.addEventListener('error',()=>{
       const idx=queue.findIndex(x=>x.uid===t.uid);
       if(idx>=0&&prepared.file) queue[idx]=Object.assign({},prepared,{uid:t.uid});
       syncTrackFile(Object.assign({},prepared,{uid:t.uid}));
-      setStatus(''); setErr(''); playAt(currentIndex,{manual:true});
+      setStatus(''); setErr('');
+      // 頭から再生し直さず、止まった位置から続ける
+      if(errPos>3&&keepErrPos) pendingRestore={uid:t.uid,pos:errPos};
+      playAt(currentIndex,{manual:true,keepPos:keepErrPos});
     }).catch(()=>{ setStatus(''); setErr('再生できませんでした: '+t.title,'error'); });
     return;
   }
   // キャッシュ実体が消えていたら file を空にして1回だけ再取得
   if(t.file&&(t.url||t.video_id)&&!t._prepareRetried){
     t._prepareRetried=true; t.file='';
-    playAt(currentIndex,{manual:true}); return;
+    if(errPos>3&&keepErrPos) pendingRestore={uid:t.uid,pos:errPos};
+    playAt(currentIndex,{manual:true,keepPos:keepErrPos}); return;
   }
   consecutiveFailures++;
   setErr('再生できない曲を飛ばしたよ: '+t.title,'error');
@@ -2413,14 +2553,16 @@ audio.addEventListener('error',()=>{
   }
   userPlayIntent=false; renderNow();
 });
+['waiting','stalled','seeking'].forEach(ev=>
+  audio.addEventListener(ev,()=>{ silenceSince=0; silenceStartT=0; }));
 audio.addEventListener('seeked',()=>{
-  silenceSince=0; lastPosForStats=audio.currentTime;
+  silenceSince=0; silenceStartT=0; lastPosForStats=audio.currentTime;
   if(!audio.duration||audio.currentTime<audio.duration-0.5) endedAtQueueEnd=false;
   lastErrorKey=''; lastErrorAt=0;
   renderProgress();
 });
 audio.addEventListener('play',()=>{ endedAtQueueEnd=false; renderNow(); drawVisualizer(); });
-audio.addEventListener('pause',()=>{ silenceSince=0; renderNow(); });
+audio.addEventListener('pause',()=>{ silenceSince=0; silenceStartT=0; renderNow(); });
 
 /* ===== 操作 ===== */
 function setRepeat(m){ repeatMode=m; renderSegs(); saveState(); }
@@ -2518,11 +2660,15 @@ function renderRadioState(){
 }
 function seekBy(d){
   if(!current()){ toast('曲を選択してください'); return; }
-  if(audio.duration){ audio.currentTime=Math.max(0,Math.min(audio.duration,audio.currentTime+d));
+  if(audio.duration){
+    const target=Math.max(0,Math.min(audio.duration,audio.currentTime+d));
+    noteManualSeek(target);
+    audio.currentTime=target;
     endedAtQueueEnd=false; renderProgress(); }
 }
 function cycleAB(){
   if(!current()){ toast('曲を選択してください'); return; }
+  abHold=false;
   if(abA===null){ abA=audio.currentTime; toast('A地点: '+fmt(abA)); }
   else if(abB===null){ abB=audio.duration?Math.min(audio.currentTime,audio.duration-0.25):audio.currentTime; if(abB<=abA){abB=null;toast('BはAより後の位置に設定してください');} else toast('A-Bリピート: '+fmt(abA)+'〜'+fmt(abB)); }
   else { abA=abB=null; toast('A-Bリピート解除'); }
@@ -2537,7 +2683,9 @@ let seekDragging=false;
 function seekFromEvent(e){
   if(!audio.duration||!isFinite(audio.duration)) return;
   const r=$('seekBar').getBoundingClientRect();
-  audio.currentTime=audio.duration*Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+  const target=audio.duration*Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+  noteManualSeek(target);
+  audio.currentTime=target;
   endedAtQueueEnd=false;
   lastPosForStats=audio.currentTime; renderProgress();
 }
@@ -2553,8 +2701,8 @@ $('seekBar').addEventListener('keydown',e=>{
   if(!audio.duration) return;
   if(e.key==='ArrowRight'||e.key==='ArrowUp'){ e.preventDefault(); e.stopPropagation(); seekBy(10); }
   else if(e.key==='ArrowLeft'||e.key==='ArrowDown'){ e.preventDefault(); e.stopPropagation(); seekBy(-10); }
-  else if(e.key==='Home'){ e.preventDefault(); audio.currentTime=0; endedAtQueueEnd=false; }
-  else if(e.key==='End'){ e.preventDefault(); audio.currentTime=Math.max(0,audio.duration-1); }
+  else if(e.key==='Home'){ e.preventDefault(); noteManualSeek(0); audio.currentTime=0; endedAtQueueEnd=false; }
+  else if(e.key==='End'){ e.preventDefault(); const tp=Math.max(0,audio.duration-1); noteManualSeek(tp); audio.currentTime=tp; }
   else if(e.key==='PageUp'){ e.preventDefault(); seekBy(30); }
   else if(e.key==='PageDown'){ e.preventDefault(); seekBy(-30); }
   renderProgress();
@@ -2563,8 +2711,8 @@ $('seekBar').addEventListener('keydown',e=>{
 function clearCurrentDerivedState(){
   lyrics={lines:[],plain:'',status:''};
   relatedTracks=[]; relatedForUid=null; captionTracks=[];
-  sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null;
-  abA=abB=null; updateAB();
+  sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null; sponsorVideoId=null; sponsorManualHold=null;
+  abA=abB=null; abHold=false; updateAB();
   silenceSince=0; silenceToastUid=null; endedAtQueueEnd=false;
   lastCountedUid=null; lastErrorKey=''; lastErrorAt=0; pendingRestore=null;
   if('mediaSession' in navigator){
@@ -2588,7 +2736,7 @@ function clearQueue(){
     toast('再生中の曲以外を削除しました');
   }else{
     queue=[]; currentIndex=-1;
-    userPlayIntent=false;
+    userPlayIntent=false; srcGeneration++; audioUid=null;
     audio.pause(); audio.removeAttribute('src'); audio.load();
     clearCurrentDerivedState();
     toast('キューを空にしました');
@@ -2608,7 +2756,7 @@ function removeQueue(i){
   if(i<currentIndex) currentIndex--;
   else if(wasCurrent){
     currentIndex=queue.length?Math.min(i,queue.length-1):-1;
-    userPlayIntent=false;
+    userPlayIntent=false; srcGeneration++; audioUid=null;
     audio.pause(); audio.removeAttribute('src'); audio.load();
     clearCurrentDerivedState();
   }
@@ -2986,7 +3134,9 @@ function renderLyrics(){
 function seekLyrics(i){
   const l=lyrics.lines&&lyrics.lines[i];
   if(!l){ toast('この行へは移動できません'); return; }
-  audio.currentTime=Math.max(0,l.time-lyricsOffset);
+  const target=Math.max(0,l.time-lyricsOffset);
+  noteManualSeek(target);
+  audio.currentTime=target;
   endedAtQueueEnd=false;
   updateLyricsHighlight(true);
 }
@@ -3040,7 +3190,7 @@ function startLyricsSync(){
   if(!lyricsSyncRaf&&!audio.paused)
     lyricsSyncRaf=requestAnimationFrame(lyricsSyncLoop);
 }
-audio.addEventListener('play',startLyricsSync);
+audio.addEventListener('play',()=>{ applyVolume(); startLyricsSync(); });
 audio.addEventListener('playing',startLyricsSync);
 audio.addEventListener('pause',()=>updateLyricsHighlight(true));
 audio.addEventListener('seeked',()=>updateLyricsHighlight(true));
@@ -3146,6 +3296,7 @@ function renderNow(){
       navigator.mediaSession.setActionHandler('seekforward',()=>seekBy(10));
       navigator.mediaSession.setActionHandler('seekto',d=>{
         if(d.seekTime==null) return;
+        noteManualSeek(d.seekTime);
         if(d.fastSeek&&audio.fastSeek) audio.fastSeek(d.seekTime);
         else audio.currentTime=d.seekTime;
         endedAtQueueEnd=false;
@@ -4610,7 +4761,9 @@ document.addEventListener('click',e=>{
   else if(a==='pin'){ const t=listedOrToast(ctx,key); if(t) pinTrack(t); }
   else if(a==='chapter'){
     if(!current()){ toast('曲を選択してください'); return; }
-    audio.currentTime=clampNum(el.dataset.time,0,86400,0);
+    const target=clampNum(el.dataset.time,0,86400,0);
+    noteManualSeek(target);
+    audio.currentTime=target;
     endedAtQueueEnd=false;
     lastPosForStats=audio.currentTime; renderProgress(); }
   else if(a==='jump-search'){ jumpTo('card-search'); $('q').focus(); }

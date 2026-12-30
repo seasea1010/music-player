@@ -29,7 +29,8 @@ const TOKEN_PLACEHOLDER: &str = "__MUSIC_PLAYER_TOKEN__";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
     script-src 'self' 'unsafe-inline'; \
     style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: https:; \
+    img-src 'self' data: https://*.ytimg.com https://*.ggpht.com \
+    https://*.googleusercontent.com https://*.scdn.co; \
     media-src 'self'; \
     connect-src 'self'; \
     font-src 'self' data:; \
@@ -208,7 +209,7 @@ async fn json_body(req: Request) -> Result<Value, Response> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !content_type.starts_with("application/json") {
+    if content_type.split(';').next().map(str::trim) != Some("application/json") {
         return Err(bad_request(
             "Content-Typeはapplication/jsonで送ってね",
         ));
@@ -269,13 +270,25 @@ async fn local_only(
             .get(TOKEN_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let query_token = req
-            .uri()
-            .query()
-            .and_then(|q| {
-                q.split('&').find_map(|pair| pair.strip_prefix("token="))
-            })
-            .unwrap_or("");
+        // クエリトークンはヘッダを付けられない経路だけに限定する
+        // （メディア再生・ストリーム・sendBeacon の状態保存）。
+        // それ以外はヘッダ必須にして、URLに残るトークンの
+        // 有効範囲を最小にする。
+        let path = req.uri().path();
+        let query_token_allowed = path.starts_with("/media/")
+            || path == "/api/stream"
+            || (path == "/api/state"
+                && req.method() == axum::http::Method::POST);
+        let query_token = if query_token_allowed {
+            req.uri()
+                .query()
+                .and_then(|q| {
+                    q.split('&').find_map(|pair| pair.strip_prefix("token="))
+                })
+                .unwrap_or("")
+        } else {
+            ""
+        };
         if !token_matches(header_token, &state.api_token)
             && !token_matches(query_token, &state.api_token)
         {
@@ -292,6 +305,16 @@ async fn local_only(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    // 状態・検索結果等をブラウザキャッシュに残さない
+    // （メディア側が付けた private, max-age は上書きしない）
+    if !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    // トークンが漏れても他サイトから埋め込み取得できないように
+    h.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
     resp
 }
 
@@ -304,22 +327,40 @@ fn is_local_host(host_header: &str) -> bool {
 /// authority 文字列からホスト部分だけを取り出す。
 fn parse_authority_host(authority: &str) -> Option<String> {
     let authority = authority.trim();
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u32>().map(|p| p <= 65535).unwrap_or(false)
+    };
     if let Some(rest) = authority.strip_prefix('[') {
         // [::1] / [::1]:port 形式
         let (host, tail) = rest.split_once(']')?;
-        if tail.is_empty() || tail.starts_with(':') {
+        if tail.is_empty()
+            || tail.strip_prefix(':').map(valid_port).unwrap_or(false)
+        {
             return Some(host.to_ascii_lowercase());
         }
         return None;
     }
-    let host = authority.split(':').next().unwrap_or("");
+    let mut parts = authority.split(':');
+    let host = parts.next().unwrap_or("");
     if host.is_empty() {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    // ポートが付く場合は数値ポート1つだけ（127.0.0.1:80:80 等を弾く）
+    match (parts.next(), parts.next()) {
+        (None, None) => Some(host.to_ascii_lowercase()),
+        (Some(port), None) if valid_port(port) => {
+            Some(host.to_ascii_lowercase())
+        }
+        _ => None,
+    }
 }
 
 fn is_local_origin(origin: &str) -> bool {
@@ -329,8 +370,12 @@ fn is_local_origin(origin: &str) -> bool {
     let Some(rest) = rest else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    // パス付きOriginは通常あり得ない。authorityだけを見る
+    // Origin は scheme://authority だけの形。パス・クエリ・
+    // フラグメント付きは通常あり得ないので弾く
+    if rest.contains(['/', '?', '#']) {
+        return false;
+    }
+    let authority = rest;
     match parse_authority_host(authority).as_deref() {
         Some("127.0.0.1" | "localhost" | "::1") => true,
         _ => false,
@@ -396,8 +441,36 @@ async fn api_prepare(State(state): State<Arc<AppState>>, req: Request) -> Respon
             } else {
                 state.config.cache_dir()
             };
-            // area配下の実ファイル（symlinkで外を指さない）だけ即返す
+            // area配下の実ファイル（symlinkで外を指さない）だけ即返す。
+            // クライアント申告の track をそのまま返さず、外部へ
+            // 出ていく項目（サムネイルURL等）は検証してから返す
             if ytdlp::file_within(&dir, file).is_some() {
+                let mut track = track;
+                if let Some(obj) = track.as_object_mut() {
+                    let thumb = obj
+                        .get("thumbnail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    obj.insert(
+                        "thumbnail".to_string(),
+                        json!(ytdlp::sane_thumbnail(&thumb)),
+                    );
+                    let url = obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !ytdlp::is_youtube_url(&url) {
+                        obj.insert("url".to_string(), json!(""));
+                    }
+                    for key in ["title", "artist", "track"] {
+                        if let Some(v) = obj.get(key).and_then(Value::as_str) {
+                            let capped: String = v.chars().take(1000).collect();
+                            obj.insert(key.to_string(), json!(capped));
+                        }
+                    }
+                }
                 return ok(json!({ "track": track }));
             }
         }
@@ -843,9 +916,7 @@ async fn api_stream(
                 "/media/{}/{}?token={}",
                 area,
                 percent_encode_component(&cached.file),
-                percent_encode_component(
-                    params.get("token").map(|s| s.as_str()).unwrap_or("")
-                )
+                percent_encode_component(&state.api_token)
             );
             let mut resp = Response::new(Body::empty());
             *resp.status_mut() = StatusCode::TEMPORARY_REDIRECT;
@@ -1727,12 +1798,19 @@ fn sniff_audio(head: &[u8], ext: &str) -> bool {
 }
 
 async fn api_upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> Response {
+    // 同時アップロード上限（1GB×無制限並行でディスクを埋めない）
+    let _upload_permit = state
+        .upload_semaphore
+        .acquire()
+        .await
+        .expect("semaphore closed");
     let _ = tokio::fs::create_dir_all(state.config.library_dir()).await;
     let mut tracks: Vec<Value> = Vec::new();
     // 途中失敗時に孤児ファイルを残さないよう、作ったものを全部覚える
     let mut created: Vec<std::path::PathBuf> = Vec::new();
     let mut total_bytes: usize = 0;
     let mut file_count: usize = 0;
+    let mut field_count: usize = 0;
 
     macro_rules! fail {
         ($message:expr) => {{
@@ -1749,6 +1827,10 @@ async fn api_upload(State(state): State<Arc<AppState>>, mut multipart: Multipart
             Ok(None) => break,
             Err(e) => fail!(format!("アップロードに失敗しました: {e}")),
         };
+        field_count += 1;
+        if field_count > MAX_UPLOAD_FILES * 2 {
+            fail!("フィールドが多すぎます".to_string());
+        }
         if field.name() != Some("files") {
             continue;
         }
@@ -1844,10 +1926,13 @@ async fn api_upload(State(state): State<Arc<AppState>>, mut multipart: Multipart
         } else {
             stored
         };
-        let title = std::path::Path::new(&base_name)
+        let title: String = std::path::Path::new(&base_name)
             .file_stem()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or(base_name);
+            .unwrap_or(base_name)
+            .chars()
+            .take(500)
+            .collect();
         tracks.push(json!({
             "id": format!("local-{stored}"),
             "title": title,
@@ -1915,6 +2000,15 @@ async fn media(
         "cache" => state.config.cache_dir(),
         _ => return err("見つかりません", StatusCode::NOT_FOUND),
     };
+    // 音声拡張子だけ配信する（cache の index.json や、置かれた
+    // HTML/SVG 等を同一オリジンで配らない）
+    let ext = std::path::Path::new(&name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ytdlp::is_audio_ext(&ext) {
+        return err("見つかりません", StatusCode::NOT_FOUND);
+    }
     // area配下の実ファイルだけ配信（トラバーサル・symlink脱出防止）
     let Some(path) = ytdlp::file_within(&dir, &name) else {
         return err("見つかりません", StatusCode::NOT_FOUND);
@@ -2092,6 +2186,14 @@ async fn api_state_post(State(state): State<Arc<AppState>>, req: Request) -> Res
         ));
         let written = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&tmp)?;
+            // 再生履歴等を含むので所有者だけ読める権限にする
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -2282,23 +2384,28 @@ async fn api_open_folder(State(state): State<Arc<AppState>>, req: Request) -> Re
 }
 
 fn open_folder(path: &std::path::Path) -> Result<(), String> {
+    // 裸の名前だと Windows ではカレントフォルダの同名 exe を
+    // 掴み得るため、絶対パスで起動する
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(path);
+        let mut c = std::process::Command::new("/usr/bin/open");
+        c.arg("--").arg(path);
         c
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("explorer");
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let mut c = std::process::Command::new(root.join("explorer.exe"));
         c.arg(path);
         c
     };
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let mut cmd = {
         // Android等では開けない。Linuxデスクトップではxdg-openが使える
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(path);
+        let mut c = std::process::Command::new("/usr/bin/xdg-open");
+        c.arg("--").arg(path);
         c
     };
     let mut child = cmd
@@ -2378,6 +2485,38 @@ mod tests {
         assert!(is_local_origin("http://localhost:45003"));
         assert!(!is_local_origin("https://evil.example.com"));
         assert!(!is_local_origin("http://127.0.0.1.evil.com"));
+    }
+
+    #[tokio::test]
+    async fn query_token_scope_and_media_ext() {
+        let (config, dir) = test_config();
+        std::fs::write(config.cache_dir().join("index.json"), b"{}").unwrap();
+        let (app, token) = router_and_token(config);
+        // クエリトークンは通常APIでは効かない
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/cache?token={token}"))
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // index.json はメディアとして配らない
+        let resp = app
+            .oneshot(
+                Request::get("/media/cache/index.json")
+                    .header(header::HOST, "127.0.0.1:17654")
+                    .header(TOKEN_HEADER, token.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2528,6 +2667,13 @@ mod tests {
         assert!(is_local_origin("http://[::1]:17654"));
         assert!(!is_local_origin("http://[::1].evil.com"));
         assert!(!is_local_origin("null"));
+        assert!(!is_local_host("127.0.0.1:99999"));
+        assert!(!is_local_host("127.0.0.1:80:80"));
+        assert!(!is_local_host("127.0.0.1:abc"));
+        assert!(!is_local_host("[::1]evil"));
+        assert!(!is_local_origin("http://127.0.0.1:17654/path"));
+        assert!(!is_local_origin("http://user@127.0.0.1:17654"));
+        assert!(!is_local_origin("http://127.0.0.1@evil.example.com"));
     }
 
     #[test]

@@ -173,7 +173,7 @@ impl Drop for ProcessGroupGuard {
         #[cfg(unix)]
         {
             // プロセスグループごと SIGKILL（負のPID指定）
-            let _ = std::process::Command::new("kill")
+            let _ = std::process::Command::new("/bin/kill")
                 .args(["-KILL", &format!("-{pid}")])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -182,7 +182,12 @@ impl Drop for ProcessGroupGuard {
         }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("taskkill")
+            let root = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let _ = std::process::Command::new(
+                root.join("System32").join("taskkill.exe"),
+            )
                 .args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -246,6 +251,42 @@ async fn run_process(
     {
         use std::os::unix::process::CommandExt;
         cmd.as_std_mut().process_group(0);
+    }
+    // 子プロセス（yt-dlp / ffmpeg / deno）へ親の環境を丸ごと
+    // 渡さない。APIキー等の秘密が環境変数にある環境でも、
+    // プラグインや外部コンポーネントから読めないようにする。
+    // 動作に要るものだけ通す（プロキシは下で明示的にも外す）。
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SystemRoot",
+        "WINDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "COMSPEC",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "DENO_DIR",
+        "XDG_CACHE_HOME",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
     }
     // 環境変数のプロキシを拾うとYouTubeに弾かれることがあるので外す
     for key in [

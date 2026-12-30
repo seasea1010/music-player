@@ -54,7 +54,11 @@ pub fn resolve_binary(
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for e in entries.flatten() {
                     let fname = e.file_name().to_string_lossy().to_string();
-                    if fname.starts_with(&format!("{name}-")) {
+                    // sidecar命名（name-<triple>[.exe]）だけ。
+                    // name-*.txt 等の無関係ファイルを掴まない
+                    let sidecar = fname.starts_with(&format!("{name}-"))
+                        && (!fname.contains('.') || fname.ends_with(".exe"));
+                    if sidecar {
                         candidates.push(e.path());
                     }
                 }
@@ -68,7 +72,22 @@ pub fn resolve_binary(
             return c;
         }
     }
-    PathBuf::from(exe_name) // PATHに任せる
+    // PATH は絶対パスのエントリだけ自前で探す。裸の名前で
+    // spawn すると Windows ではカレントフォルダの同名 exe を
+    // 先に掴み得るため、見つからなければ存在しない絶対パスを
+    // 返して安全に失敗させる
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(&exe_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    base_dir.join(exe_name)
 }
 
 /// cookies.txt はデータフォルダ（base_dir）直下のものだけ使う。
@@ -324,6 +343,7 @@ fn is_global_ipv6(v6: std::net::Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
         || s[0] == 0x5f00
+        || (s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 ドキュメント
         || (s[0] & 0xffc0) == 0xfec0)
 }
 
@@ -538,7 +558,21 @@ fn canonical_youtube_url(cleaned: &str, host: &str) -> String {
         .map(|i| &after_authority[i..])
         .unwrap_or("");
     let path_and_query = path_and_query.split('#').next().unwrap_or("");
-    format!("https://{host}{path_and_query}")
+    // クエリは原則落とす（si= 等の追跡パラメータを外部へ
+    // 持ち回らない）。検索結果URLの search_query だけ残す
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    if path == "/results" {
+        if let Some(q) = query.and_then(|q| {
+            q.split('&')
+                .find(|pair| pair.starts_with("search_query="))
+        }) {
+            return format!("https://{host}{path}?{q}");
+        }
+    }
+    format!("https://{host}{path}")
 }
 
 /// URL文字列からクエリパラメータを1つ取る（素朴な走査）。
@@ -791,6 +825,12 @@ fn write_index_locked(config: &AppConfig, index: &Value) {
     let written = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -868,20 +908,25 @@ pub fn cached_track(config: &AppConfig, video_id: &str) -> Option<Track> {
         id: video_id.to_string(),
         title,
         duration: sane_duration(entry.get("duration").and_then(Value::as_f64)),
-        artist: entry
-            .get("artist")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        track: entry
-            .get("track")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        video_id: video_id.to_string(),
-        thumbnail: sane_thumbnail(
-            entry.get("thumbnail").and_then(Value::as_str).unwrap_or(""),
+        artist: trunc(
+            entry.get("artist").and_then(Value::as_str).unwrap_or(""),
+            1000,
         ),
+        track: trunc(
+            entry.get("track").and_then(Value::as_str).unwrap_or(""),
+            1000,
+        ),
+        video_id: video_id.to_string(),
+        thumbnail: {
+            let sane = sane_thumbnail(
+                entry.get("thumbnail").and_then(Value::as_str).unwrap_or(""),
+            );
+            if sane.is_empty() {
+                format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg")
+            } else {
+                sane
+            }
+        },
         chapters: sane_chapters(entry.get("chapters")),
         abr: sane_duration(entry.get("abr").and_then(Value::as_f64)),
         acodec: entry
@@ -962,10 +1007,39 @@ fn sane_duration(value: Option<f64>) -> f64 {
     }
 }
 
-/// サムネイルは https のものだけ通す。
-fn sane_thumbnail(url: &str) -> String {
-    if url.starts_with("https://") && url.chars().count() <= 2048 {
-        url.to_string()
+/// サムネイルURLの検証。フロントが <img> で直接読みに行くため、
+/// 任意ホストを許すと第三者サーバー（Invidious等）や汚染された
+/// 索引／状態経由で LAN 内アドレスへのGETや追跡ピクセルを
+/// 仕込める。YouTube／Spotify の画像配信ホストだけ通す。
+pub(crate) fn sane_thumbnail(url: &str) -> String {
+    const THUMB_HOST_SUFFIXES: &[&str] =
+        &["ytimg.com", "ggpht.com", "googleusercontent.com", "scdn.co"];
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return String::new();
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return String::new();
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.port(), None | Some(443))
+    {
+        return String::new();
+    }
+    let Some(host) = parsed.host_str() else {
+        return String::new();
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_private_host(&host) {
+        return String::new();
+    }
+    let allowed = THUMB_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")));
+    if allowed {
+        parsed.to_string()
     } else {
         String::new()
     }
@@ -1393,6 +1467,29 @@ pub async fn resolve_playlist(
 
 // ===== 取得（ダウンロード） =====
 
+/// ffmpeg 変換の引数。入力はローカルファイルだけに限定する
+/// （細工したコンテナが外部URLや別ファイルを取りに行く
+/// SSRF／ローカルファイル読み出しを防ぐ）。音声1本だけ取り、
+/// 字幕・データ・映像は落とす。
+fn ffmpeg_convert_args(path: &Path, tmp: &Path, codec_args: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-i".into(),
+        path.to_string_lossy().to_string(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+    ];
+    args.extend(codec_args.iter().map(|a| a.to_string()));
+    args.push(tmp.to_string_lossy().to_string());
+    args
+}
+
 /// MacのWKWebViewで鳴らない形式を、できるだけ音質を落とさず変換する。
 /// FLAC等のロスレスはALAC、Opus等はAAC 320kbps（aac_at優先）。
 pub async fn ensure_playable(config: &AppConfig, path: &Path) -> PathBuf {
@@ -1435,15 +1532,7 @@ pub async fn ensure_playable(config: &AppConfig, path: &Path) -> PathBuf {
     };
     let runner = config.ytdlp_runner();
     for args in codec_args {
-        let mut ffmpeg_args: Vec<String> = vec![
-            "-nostdin".into(),
-            "-y".into(),
-            "-i".into(),
-            path.to_string_lossy().to_string(),
-            "-vn".into(),
-        ];
-        ffmpeg_args.extend(args.iter().map(|a| a.to_string()));
-        ffmpeg_args.push(tmp.to_string_lossy().to_string());
+        let ffmpeg_args = ffmpeg_convert_args(path, &tmp, &args);
         let result =
             tokio::time::timeout(Duration::from_secs(900), runner.run_ffmpeg(ffmpeg_args))
                 .await;
@@ -1487,23 +1576,30 @@ fn track_from_info(info: &Value, file_name: &str) -> Track {
             1000,
         ),
         duration: sane_duration(info.get("duration").and_then(Value::as_f64)),
-        artist: info
-            .get("artist")
-            .or_else(|| info.get("creator"))
-            .or_else(|| info.get("uploader"))
-            .or_else(|| info.get("channel"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        track: info
-            .get("track")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        video_id: video_id.to_string(),
-        thumbnail: sane_thumbnail(
-            info.get("thumbnail").and_then(Value::as_str).unwrap_or(""),
+        artist: trunc(
+            info.get("artist")
+                .or_else(|| info.get("creator"))
+                .or_else(|| info.get("uploader"))
+                .or_else(|| info.get("channel"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            1000,
         ),
+        track: trunc(
+            info.get("track").and_then(Value::as_str).unwrap_or(""),
+            1000,
+        ),
+        video_id: video_id.to_string(),
+        thumbnail: {
+            let sane = sane_thumbnail(
+                info.get("thumbnail").and_then(Value::as_str).unwrap_or(""),
+            );
+            if sane.is_empty() && !video_id.is_empty() {
+                format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg")
+            } else {
+                sane
+            }
+        },
         chapters: sane_chapters(info.get("chapters")),
         abr: sane_duration(info.get("abr").and_then(Value::as_f64)),
         acodec: info
@@ -1734,6 +1830,9 @@ fn valid_instance_uri(uri: &str) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
+        && url.port() != Some(0)
+        // パス付きベースは任意サービスへのGETに化けるので origin のみ
+        && matches!(url.path(), "" | "/")
         && url.query().is_none()
         && url.fragment().is_none()
         && url
@@ -1753,7 +1852,11 @@ pub(crate) async fn read_body_capped(
         }
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
         if body.len() + chunk.len() > cap {
             return Err("レスポンスが大きすぎます".to_string());
         }
@@ -1815,7 +1918,8 @@ async fn invidious_instances(http: &reqwest::Client) -> Vec<String> {
             }
         }
     }
-    instances.truncate(12);
+    // 失敗時に検索語が渡る第三者の数を絞る
+    instances.truncate(6);
     *crate::lock(instances_cache()) =
         Some((std::time::Instant::now(), instances.clone()));
     instances
@@ -1850,7 +1954,8 @@ async fn invidious_get_json(
                 }
             }
             Ok(resp) => last_error = format!("HTTP {}", resp.status()),
-            Err(e) => last_error = e.to_string(),
+            // エラー文に検索語入りURLを含めない
+            Err(e) => last_error = e.without_url().to_string(),
         }
     }
     Err(format!("Invidiousに接続できません: {last_error}"))
@@ -2036,22 +2141,23 @@ async fn download_streaming(
         .timeout(Duration::from_secs(300))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    if let Some(content_type) = resp
+    // Content-Type 無しの応答も受け付けない（HTML等を音声として
+    // 保存して ffmpeg に食わせない）
+    let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-    {
-        let ct = content_type.to_ascii_lowercase();
-        let ok = ct.starts_with("audio/")
-            || ct.starts_with("video/")
-            || ct.starts_with("application/octet-stream");
-        if !ok {
-            return Err(format!("音声ではない応答です（{ct}）"));
-        }
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let ok = content_type.starts_with("audio/")
+        || content_type.starts_with("video/")
+        || content_type.starts_with("application/octet-stream");
+    if !ok {
+        return Err("音声ではない応答です".to_string());
     }
     if let Some(len) = resp.content_length() {
         if len == 0 || len > MAX_DOWNLOAD_BYTES {
@@ -2072,7 +2178,11 @@ async fn download_streaming(
             .await
             .map_err(|e| e.to_string())?;
         let mut total: u64 = 0;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
             total += chunk.len() as u64;
             if total > MAX_DOWNLOAD_BYTES {
                 return Err("ファイルが大きすぎます".to_string());
@@ -2514,6 +2624,37 @@ printf '{"id":"dQw4w9WgXcQ","title":"Test Song","duration":213,"uploader":"Teste
         assert!(PREFERRED_INVIDIOUS_INSTANCES
             .iter()
             .all(|uri| valid_instance_uri(uri)));
+    }
+
+    #[test]
+    fn thumbnail_allowlist() {
+        assert!(!sane_thumbnail("https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg").is_empty());
+        assert!(!sane_thumbnail("https://lh3.googleusercontent.com/abc").is_empty());
+        assert!(!sane_thumbnail("https://i.scdn.co/image/abc").is_empty());
+        for bad in [
+            "https://127.0.0.1:8080/track.gif",
+            "https://192.168.1.1/x.jpg",
+            "https://evil.example.com/track.gif",
+            "https://i.ytimg.com.evil.example.com/x.jpg",
+            "https://user@i.ytimg.com/x.jpg",
+            "https://i.ytimg.com:8443/x.jpg",
+            "http://i.ytimg.com/x.jpg",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(sane_thumbnail(bad), "", "通ってしまった: {bad}");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_args_lock_protocols() {
+        let args = ffmpeg_convert_args(
+            Path::new("/tmp/in.webm"),
+            Path::new("/tmp/out.m4a"),
+            &["-c:a", "aac"],
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-protocol_whitelist file -i /tmp/in.webm"));
+        assert!(joined.contains("-map 0:a:0"));
     }
 
     #[tokio::test]
