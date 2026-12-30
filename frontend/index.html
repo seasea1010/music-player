@@ -2069,11 +2069,11 @@ let silenceBuf=null;
 let endFadeUid=null;
 audio.addEventListener('timeupdate',()=>{
   renderProgress(); updateLyricsHighlight();
-  const fs=effectiveFadeSec(), d=audio.duration||0, t=current();
-  if(fs&&d&&t&&!audio.paused&&repeatMode!=='one'){
+  const fs=effectiveFadeSec(), d=audio.duration||0, endFadeTrack=current();
+  if(fs&&d&&endFadeTrack&&!audio.paused&&repeatMode!=='one'){
     const remain=d-audio.currentTime;
-    if(remain<=fs/2&&remain>0&&endFadeUid!==t.uid){
-      endFadeUid=t.uid; ensureAudioGraph();
+    if(remain<=fs/2&&remain>0&&endFadeUid!==endFadeTrack.uid){
+      endFadeUid=endFadeTrack.uid; ensureAudioGraph();
       if(gainNode){
         const startVol=gainNode.gain.value, t0=performance.now();
         const token=++fadeToken;
