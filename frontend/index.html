@@ -1244,7 +1244,9 @@ function makeImpulse(ctx,dur,decay){
 function applySpatial(){
   if(!spatialDry||!spatialWet) return;
   const on=$('optSpatial').checked;
-  const k=on?($('spatialStrength').value/100):0;
+  // 1倍速以外ではピッチ保持と残響の同時処理が途切れやすいため弱める
+  const speedFactor=(typeof effectiveSpeed==='function'&&effectiveSpeed()!==1)?0.35:1;
+  const k=(on?($('spatialStrength').value/100):0)*speedFactor;
   spatialWet.gain.value=k*0.55;
   spatialDry.gain.value=1-k*0.25;
 }
@@ -2435,12 +2437,31 @@ function toggleShuffle(){
 }
 function setSpeed(v){ speed=v; applySpeed(); renderSegs(); saveState(); }
 function effectiveSpeed(){ return eqMode==='nightcore'?Math.max(speed,1.25):speed; }
+let speedRampToken=0;
 function applySpeed(){
+  const target=effectiveSpeed();
   // src差し替えでplaybackRateが1に戻るブラウザがあるため既定値も揃える
-  audio.defaultPlaybackRate=effectiveSpeed();
-  if(audio.playbackRate!==effectiveSpeed()) audio.playbackRate=effectiveSpeed();
-  audio.preservesPitch=$('preservePitch').checked&&eqMode!=='nightcore';
-  if('webkitPreservesPitch' in audio) audio.webkitPreservesPitch=audio.preservesPitch;
+  audio.defaultPlaybackRate=target;
+  const wantPitch=$('preservePitch').checked&&eqMode!=='nightcore';
+  if(audio.preservesPitch!==wantPitch) audio.preservesPitch=wantPitch;
+  if('webkitPreservesPitch' in audio&&audio.webkitPreservesPitch!==wantPitch)
+    audio.webkitPreservesPitch=wantPitch;
+  // 速度を一気に変えるとピッチ保持処理が途切れる環境があるため、
+  // 再生中は短時間でなめらかに寄せる。停止中は即時。
+  const token=++speedRampToken;
+  if(audio.paused||Math.abs(audio.playbackRate-target)<0.001){
+    if(audio.playbackRate!==target) audio.playbackRate=target;
+  }else{
+    const from=audio.playbackRate, t0=performance.now(), dur=350;
+    (function step(){
+      if(token!==speedRampToken) return;
+      const p=Math.min(1,(performance.now()-t0)/dur);
+      audio.playbackRate=from+(target-from)*p;
+      if(p<1) requestAnimationFrame(step);
+    })();
+  }
+  // 速度変更中は空間処理の負荷を落として途切れを防ぐ
+  applySpatial();
 }
 function setEq(m){ eqMode=m; ensureAudioGraph(); applyEq(); applySpeed(); renderSegs(); saveState(); }
 function setVolume(v){ volume=+v; muted=false; ensureAudioGraph(); applyVolume();
@@ -3024,7 +3045,11 @@ audio.addEventListener('playing',startLyricsSync);
 audio.addEventListener('pause',()=>updateLyricsHighlight(true));
 audio.addEventListener('seeked',()=>updateLyricsHighlight(true));
 audio.addEventListener('ratechange',()=>{
-  if(Math.abs(audio.playbackRate-effectiveSpeed())>0.001) applySpeed();
+  // ランプ中（目標へ寄せている途中）は中間値を許容する
+  const target=effectiveSpeed();
+  const ramping=Math.abs(audio.playbackRate-target)>0.001
+    &&Math.sign(target-audio.playbackRate)!==0;
+  if(!ramping&&Math.abs(audio.playbackRate-target)>0.001) applySpeed();
   startLyricsSync();
 });
 audio.addEventListener('loadedmetadata',()=>updateLyricsHighlight(true));
