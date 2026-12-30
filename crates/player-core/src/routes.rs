@@ -98,6 +98,7 @@ fn build_router(state: Arc<AppState>, index_html: Option<&'static str>) -> Route
         .route("/api/suggest", get(api_suggest))
         .route("/api/lyrics", post(api_lyrics))
         .route("/api/translate", post(api_translate))
+        .route("/api/captions", post(api_captions))
         .route("/api/sponsorblock", post(api_sponsorblock))
         .route(
             "/api/upload",
@@ -742,6 +743,18 @@ async fn api_lyrics(State(state): State<Arc<AppState>>, req: Request) -> Respons
 
 /// 歌詞翻訳。無料経路（Google翻訳の公開エンドポイント→MyMemory）を順に試す。
 /// 結果はキャッシュし、同じ行を何度も翻訳しない。
+
+/// YouTube字幕トラック一覧。
+async fn api_captions(State(_state): State<Arc<AppState>>, req: Request) -> Response {
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let track = data.get("track").cloned().unwrap_or_else(|| json!({}));
+    let tracks = lyrics::list_captions(&track).await;
+    ok(json!({ "captions": tracks }))
+}
+
 async fn api_translate(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let data = match json_body(req).await {
         Ok(v) => v,

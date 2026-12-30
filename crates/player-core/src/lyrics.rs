@@ -82,3 +82,10 @@ pub async fn fetch_lyrics(track: &Value, source: &str) -> Result<Value, String> 
         })),
     }
 }
+
+/// YouTube字幕トラック一覧をJSONで返す。
+pub async fn list_captions(track: &Value) -> Value {
+    let input = track_input(track);
+    let tracks = player_lyrics::list_caption_tracks(&input).await;
+    serde_json::to_value(&tracks).unwrap_or_else(|_| json!([]))
+}

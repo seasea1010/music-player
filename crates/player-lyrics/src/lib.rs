@@ -262,6 +262,18 @@ async fn http_post_form(
     Some(http_post_form_full(url, headers, form).await?.body)
 }
 
+async fn http_post_json(url: &str, body: &Value) -> Option<Value> {
+    let resp = client()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .ok()?;
+    let text = read_response(resp, None).await?.body;
+    serde_json::from_str(&text).ok()
+}
+
 async fn http_json(url: &str, headers: &[(&str, &str)]) -> Option<Value> {
     serde_json::from_str(&http_get(url, headers).await?).ok()
 }
@@ -526,7 +538,7 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
 fn is_credit_line(text: &str) -> bool {
     static CREDIT: OnceLock<Regex> = OnceLock::new();
     let credit = CREDIT.get_or_init(|| {
-        Regex::new(r"(?i)^(作詞|作曲|編曲|制作|出品|プロデュース|词|詞|曲|编曲|編曲|制作人|lyrics?\s+by|written\s+by|composed\s+by|music\s+by|words\s+by|produced\s+by)\s*[:：]").unwrap()
+        Regex::new(r"(?i)^[\[【(（]?\s*(作詞|作曲|編曲|制作|出品|演唱|歌手|原唱|翻唱|混音|母带|母帶|录音|錄音|和声|和聲|吉他|贝斯|貝斯|鼓|钢琴|鋼琴|弦乐|弦樂|监制|監製|企划|企劃|统筹|統籌|发行|發行|版权|版權|OP|ED|词|詞|曲|编曲|編曲|制作人|作词|作曲|编曲|演唱|プロデュース|lyrics?\s+by|written\s+by|composed\s+by|music\s+by|words\s+by|produced\s+by|arranged\s+by|performed\s+by|vocals?\s+by)\s*[:：]").unwrap()
     });
     credit.is_match(text.trim())
 }
@@ -1286,6 +1298,33 @@ fn valid_video_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+
+/// Innertube player APIから字幕トラックを取得（watchページが弾かれた時の予備）。
+async fn caption_sources_innertube(video_id: &str) -> Vec<CaptionSource> {
+    let body = serde_json::json!({
+        "context": {"client": {
+            "clientName": "WEB",
+            "clientVersion": "2.20241201.00.00",
+            "hl": "ja", "gl": "JP"
+        }},
+        "videoId": video_id
+    });
+    let Some(data) = http_post_json(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        &body,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let items = data
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    parse_caption_items_impl(items)
+}
+
 async fn caption_sources(video_id: &str) -> Vec<CaptionSource> {
     if !valid_video_id(video_id) {
         return Vec::new();
@@ -1300,10 +1339,10 @@ async fn caption_sources(video_id: &str) -> Vec<CaptionSource> {
     )
     .await
     else {
-        return Vec::new();
+        return caption_sources_innertube(video_id).await;
     };
     let Some(start) = page.find("\"captionTracks\":") else {
-        return Vec::new();
+        return caption_sources_innertube(video_id).await;
     };
     let rest = &page[start + "\"captionTracks\":".len()..];
     let Some(arr_start) = rest.find('[') else {
@@ -1344,8 +1383,12 @@ async fn caption_sources(video_id: &str) -> Vec<CaptionSource> {
         return Vec::new();
     };
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&rest[arr_start..end]) else {
-        return Vec::new();
+        return caption_sources_innertube(video_id).await;
     };
+    parse_caption_items_impl(items)
+}
+
+fn parse_caption_items_impl(items: Vec<Value>) -> Vec<CaptionSource> {
     let mut sources = Vec::new();
     for item in items {
         let lang = jstr(&item, "languageCode");

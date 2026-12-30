@@ -707,7 +707,22 @@ input[type=range]{--fill:50%}
   </aside>
   <header>
     <h1>Music Player<span class="dot">.</span></h1>
-    <button class="mini" id="fullscreenBtn" data-call="toggleFullscreen" aria-pressed="false" title="全画面 (F11)">全画面</button>
+    <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
+      <label for="outputDevice" class="now-sub" style="margin:0">出力</label>
+      <select id="outputDevice" aria-label="出力デバイスの種類">
+        <option value="flat">そのまま</option>
+        <option value="earpods">EarPods</option>
+        <option value="airpods">AirPods</option>
+        <option value="earbuds">イヤホン（カナル型）</option>
+        <option value="headphones">ヘッドホン</option>
+        <option value="speaker">スピーカー</option>
+        <option value="car">車載</option>
+        <option value="tv">テレビ</option>
+        <option value="phone">スマホ本体</option>
+        <option value="laptop">ノートPC内蔵</option>
+      </select>
+      <button class="mini" id="fullscreenBtn" data-call="toggleFullscreen" aria-pressed="false" title="全画面 (F11)">全画面</button>
+    </span>
   </header>
     <div class="status-line" id="statusLine" role="status" aria-live="polite"></div>
     <div class="err" id="err" role="alert" aria-live="assertive"></div>
@@ -872,6 +887,8 @@ input[type=range]{--fill:50%}
       <label>歌詞ソース</label>
       <select id="lyricsSource" style="width:100%"
               aria-label="歌詞ソース"></select>
+      <select id="captionTrack" style="width:100%;margin-top:6px;display:none"
+              aria-label="字幕トラック"></select>
     </div>
     <div class="group">
       <label>歌詞タイミング</label>
@@ -1145,6 +1162,21 @@ const EQ_PRESETS = {
   rock:[5,4,2,0,-1,0,2,3,4,4], pop:[-1,1,3,4,3,1,0,1,2,2],
   jazz:[3,2,1,2,0,1,2,2,1,2], treble:[-2,-2,-1,0,1,2,4,5,6,6]
 };
+let outputDevice='flat';
+const DEVICE_PROFILES={
+  flat:{eq:[0,0,0,0,0,0,0,0,0,0],comp:null,trim:0},
+  // EarPods: 開放型で低音が逃げ、高域が刺さりやすい。低域を厚く補い、
+  // 4-8kHzの刺さりを抑え、軽いコンプで小音量でも聞き取りやすく。
+  earpods:{eq:[5,5,4,2,0,0,-1,-2,-1,0],comp:{threshold:-16,ratio:2.2},trim:1},
+  airpods:{eq:[3,3,2,1,0,0,0,1,1,0],comp:{threshold:-18,ratio:1.8},trim:0},
+  earbuds:{eq:[2,2,1,0,0,0,0,1,2,1],comp:{threshold:-18,ratio:1.8},trim:0},
+  headphones:{eq:[1,1,0,0,0,0,0,0,1,1],comp:null,trim:0},
+  speaker:{eq:[2,2,1,0,0,0,0,1,1,1],comp:{threshold:-15,ratio:2},trim:0},
+  car:{eq:[4,4,3,1,-1,-1,0,1,1,0],comp:{threshold:-13,ratio:3},trim:1},
+  tv:{eq:[-2,-1,0,2,3,3,2,1,0,-1],comp:{threshold:-14,ratio:2.5},trim:2},
+  phone:{eq:[-4,-3,0,2,3,3,2,1,0,-1],comp:{threshold:-12,ratio:3.5},trim:3},
+  laptop:{eq:[-3,-2,0,1,2,2,2,1,0,0],comp:{threshold:-14,ratio:2.5},trim:2}
+};
 let actx=null, gainNode=null, panNode=null, analyser=null, eqNodes=[], compNode=null;
 
 function uid(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,8); }
@@ -1343,7 +1375,7 @@ function snapshot(){
     currentUid:current()?current().uid:null,
     shuffleOrder, shufflePos, playHistory:playHistory.slice(-100),
     favorites, historyList, playlists,
-    playCounts, totalSeconds, repeatMode, shuffleOn, speed, eqMode, eqBands,
+    playCounts, totalSeconds, repeatMode, shuffleOn, speed, eqMode, eqBands, outputDevice,
     searchHistory, pinnedKeys, playLog:playLog.slice(-500),
     volume, muted, fadeSec, lyricsSource, lyricsOffset,
     pos: audio.currentTime||0, posUid:current()?current().uid:null,
@@ -1403,6 +1435,7 @@ function sanitizeState(s){
     speed:clampNum(s.speed,0.25,4,1),
     eqMode:['flat','bass','vocal','nightcore','rock','pop','jazz','treble','custom'].includes(s.eqMode)?s.eqMode:'flat',
     eqBands:sanitizeEqBands(s.eqBands),
+    outputDevice:['flat','earpods','airpods','earbuds','headphones','speaker','car','tv','phone','laptop'].includes(s.outputDevice)?s.outputDevice:'flat',
     volume:clampNum(s.volume,0,200,100), muted:!!s.muted,
     fadeSec:clampNum(s.fadeSec,0,30,0),
     lyricsSource:/^(auto|lrclib|musixmatch|netease|kugou|qq|kuwo|genius|vocadb|utanet|jlyric|petitlyrics|lyricsovh|azlyrics|vagalume|letras|description|captions:[A-Za-z0-9_.-]+)$/.test(s.lyricsSource||'')?s.lyricsSource:'auto',
@@ -1446,7 +1479,8 @@ async function loadState(){
   playlists=normalizePlaylists(s.playlists);
   playCounts=s.playCounts; totalSeconds=s.totalSeconds;
   repeatMode=s.repeatMode; shuffleOn=s.shuffleOn; speed=s.speed;
-  eqMode=s.eqMode; eqBands=s.eqBands; volume=s.volume;
+  eqMode=s.eqMode; eqBands=s.eqBands; volume=s.volume; outputDevice=s.outputDevice;
+  $('outputDevice').value=outputDevice;
   fadeSec=s.fadeSec; lyricsSource=s.lyricsSource; lyricsOffset=s.lyricsOffset;
   muted=s.muted; searchHistory=s.searchHistory; pinnedKeys=s.pinnedKeys; playLog=s.playLog;
   const st=s.settings;
@@ -1514,10 +1548,13 @@ function ensureAudioGraph(){
   }
 }
 function currentEq(){ return eqMode==='custom'?eqBands:(EQ_PRESETS[eqMode]||EQ_PRESETS.flat); }
-function applyEq(){ const v=currentEq(); eqNodes.forEach((n,i)=>n.gain.value=v[i]||0);
+function applyEq(){ const v=currentEq();
+  const dev=(DEVICE_PROFILES[outputDevice]||DEVICE_PROFILES.flat).eq;
+  eqNodes.forEach((n,i)=>n.gain.value=Math.max(-12,Math.min(12,(v[i]||0)+(dev[i]||0))));
   document.querySelectorAll('#eqSeg button').forEach(b=>b.classList.toggle('on',b.dataset.eq===eqMode)); }
 function applyVolume(){
-  const v=muted?0:volume/100;
+  const trim=(DEVICE_PROFILES[outputDevice]||DEVICE_PROFILES.flat).trim||0;
+  const v=muted?0:(volume/100)*Math.pow(10,trim/20);
   if(gainNode) gainNode.gain.value=v; else audio.volume=Math.min(1,v);
   $('volumeLabel').textContent=volume+'%';
   $('muteBtn').classList.toggle('on',muted);
@@ -2292,6 +2329,7 @@ async function loadLyrics(){
   resetLyricsScrollIfTrackChanged();
   const req=++lyricsRequest;
   captionTracks=[]; renderLyricsSourceOptions();
+  if(lyricsSource.startsWith('captions')) loadCaptionTracks();
   if(!$('optLyrics').checked){
     lyrics={lines:[],plain:'',status:'off',provider:''};
     renderLyrics(); return;
@@ -2304,8 +2342,9 @@ async function loadLyrics(){
     if(req!==lyricsRequest||!current()||current().uid!==t.uid) return;
     captionTracks=Array.isArray(result.captions)?result.captions.filter(c=>c&&typeof c.id==='string'&&typeof c.name==='string'):[];
     if(lyricsSource.startsWith('captions:')
+       &&captionTracks.length
        &&!captionTracks.some(c=>'captions:'+c.id===lyricsSource)){
-      lyricsSource='auto'; saveState();
+      lyricsSource='captions-auto'; saveState();
       result=await fetchLyricsData(t);
       if(req!==lyricsRequest||!current()||current().uid!==t.uid) return;
       captionTracks=Array.isArray(result.captions)?result.captions:[];
@@ -2325,7 +2364,8 @@ function setLyricsSource(v){
   const t=current();
   if(t) lyricsCache.delete(lyricsCacheKey(t));
   lyrics={lines:[],plain:'',status:'loading',provider:''};
-  renderLyrics();
+  renderLyrics(); renderLyricsSourceOptions();
+  if(v==='captions-auto'||v.startsWith('captions:')) loadCaptionTracks();
   loadLyrics(); prefetchNext();
 }
 function lyricsOffsetBy(d){
@@ -2347,13 +2387,38 @@ function renderLyricsSourceOptions(){
     +'<option value="petitlyrics">PetitLyrics</option><option value="lyricsovh">lyrics.ovh</option>'
     +'<option value="azlyrics">AZLyrics</option>'
     +'<option value="vagalume">Vagalume</option><option value="letras">Letras</option>'
-    +'<option value="description">YouTube概要欄</option></optgroup>';
-  if(captionTracks.length){
-    html+='<optgroup label="YouTube字幕">'+captionTracks.map(c=>
-      '<option value="captions:'+esc(c.id)+'">字幕: '+esc(c.name)+'</option>').join('')+'</optgroup>';
+    +'<option value="description">YouTube概要欄</option></optgroup>'
+    +'<optgroup label="YouTube"><option value="captions-auto">YouTube字幕</option></optgroup>';
+  sel.innerHTML=html;
+  sel.value=lyricsSource.startsWith('captions:')?'captions-auto':lyricsSource;
+  if(sel.value!==lyricsSource&&!lyricsSource.startsWith('captions:')){
+    sel.value='auto'; lyricsSource='auto';
   }
-  sel.innerHTML=html; sel.value=lyricsSource;
-  if(sel.value!==lyricsSource){ sel.value='auto'; lyricsSource='auto'; }
+  renderCaptionTrackOptions();
+}
+function renderCaptionTrackOptions(){
+  const box=$('captionTrack');
+  const show=lyricsSource==='captions-auto'||lyricsSource.startsWith('captions:');
+  box.style.display=show?'':'none';
+  if(!show) return;
+  if(!captionTracks.length){
+    box.innerHTML='<option value="">字幕トラックを取得中…</option>';
+    return;
+  }
+  box.innerHTML=captionTracks.map(c=>
+    '<option value="captions:'+esc(c.id)+'">'+esc(c.name)+'</option>').join('');
+  if(lyricsSource.startsWith('captions:')) box.value=lyricsSource;
+}
+async function loadCaptionTracks(){
+  const t=current(); if(!t||!t.video_id){ captionTracks=[]; renderCaptionTrackOptions(); return; }
+  try{
+    const d=await api('/api/captions',{track:t});
+    captionTracks=Array.isArray(d.captions)?d.captions:[];
+  }catch(e){ captionTracks=[]; }
+  renderCaptionTrackOptions();
+  if(!captionTracks.length&&lyricsSource.startsWith('captions')){
+    lyrics={lines:[],plain:'',status:'notfound',provider:''}; renderLyrics();
+  }
 }
 const translationCache=new Map();
 let translationRequest=0;
@@ -3511,8 +3576,15 @@ document.addEventListener('drop',e=>e.preventDefault());
 /* ===== 設定・キャッシュ ===== */
 function applyNormalize(){
   if(!compNode) return;
+  const dev=(DEVICE_PROFILES[outputDevice]||DEVICE_PROFILES.flat).comp;
   if($('optNormalize').checked){ compNode.threshold.value=-14; compNode.ratio.value=2.5; }
+  else if(dev){ compNode.threshold.value=dev.threshold; compNode.ratio.value=dev.ratio; }
   else { compNode.threshold.value=0; compNode.ratio.value=1; }
+}
+function setOutputDevice(v){
+  outputDevice=DEVICE_PROFILES[v]?v:'flat';
+  $('outputDevice').value=outputDevice;
+  ensureAudioGraph(); applyEq(); applyNormalize(); applyVolume(); saveState();
 }
 function saveSettings(){
   applyVolume(); applyNormalize(); drawVisualizer();
@@ -3844,6 +3916,8 @@ function bindStatic(){
   $('volume').addEventListener('input',e=>setVolume(e.target.value));
   $('pan').addEventListener('input',e=>setPan(e.target.value));
   $('lyricsSource').addEventListener('change',e=>setLyricsSource(e.target.value));
+  $('captionTrack').addEventListener('change',e=>{ if(e.target.value) setLyricsSource(e.target.value); });
+  $('outputDevice').addEventListener('change',e=>setOutputDevice(e.target.value));
   $('optTranslate').addEventListener('change',()=>{ saveState(); renderLyrics(); });
   $('translateLang').addEventListener('change',()=>{ saveState(); renderLyrics(); });
   $('libraryFilter').addEventListener('input',renderLibrary);
