@@ -543,23 +543,81 @@ button:disabled{opacity:.45;pointer-events:none}
   .search{flex-wrap:wrap}
   .search input{flex:1 1 100%}
 }
+
+/* ===== ビュー切替式レイアウト =====
+   全カード縦並びスクロールをやめ、サイドバーで選んだ項目だけ表示。
+   再生中・歌詞（#card-now）は右側固定（モバイルでは独立ビュー）。 */
+#card-home,#card-search,#card-queue,#card-library,#card-playlists,#card-local,#card-settings{display:none}
+body[data-view="home"] #card-home,body[data-view="search"] #card-search,
+body[data-view="queue"] #card-queue,body[data-view="library"] #card-library,
+body[data-view="playlists"] #card-playlists,body[data-view="local"] #card-local,
+body[data-view="settings"] #card-settings{display:block;animation:viewIn .22s ease}
+@keyframes viewIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.card{animation:none!important}}
+@media (min-width:920px){
+  .wrap{grid-template-areas:"header header" "main now"}
+  #card-home,#card-search,#card-queue,#card-library,#card-playlists,#card-local,#card-settings{grid-area:main;min-width:0}
+  #card-now{grid-area:now}
+}
+@media (min-width:920px) and (max-width:1179px){
+  .wrap{grid-template-areas:"sidebar sidebar" "header header" "main now"}
+}
+@media (min-width:1180px){
+  .wrap{grid-template-areas:"sidebar header header" "sidebar main now"}
+}
+@media (max-width:919px){
+  #card-now{display:none}
+  body[data-view="now"] #card-now{display:block;animation:viewIn .22s ease}
+}
+#statusLine,#err{grid-column:1/-1}
+#statusLine:empty,#err:empty{display:none}
+/* ナビの選択状態 */
+.side-nav button.active{background:var(--grad-soft);color:var(--text);font-weight:700;
+  box-shadow:inset 0 0 0 1px rgba(252,92,125,.35)}
+.side-nav button{transition:background .15s,color .15s,transform .1s}
+.side-nav button:active{transform:scale(.98)}
+/* ===== 細部の作り込み ===== */
+.card{border-radius:20px;padding:22px;box-shadow:0 12px 32px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.05)}
+.card h2{font-size:21px;font-weight:800;letter-spacing:-.02em;margin:0 0 4px}
+.card h3{font-size:15px;font-weight:700;letter-spacing:-.01em}
+button{transition:background .15s,color .15s,transform .1s,box-shadow .15s,border-color .15s}
+button:active{transform:scale(.97)}
+.list-item,.pl-row{border-radius:12px;padding:9px 10px;transition:background .15s}
+.list-item:hover,.pl-row:hover{background:var(--hover)}
+.list-item img,.pl-row img{border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,.35)}
+#queue li{border-radius:12px;transition:background .15s}
+.search input{border-radius:14px;padding:13px 16px;font-size:15px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
+.search input:focus{outline:none;border-color:rgba(252,92,125,.6);
+  box-shadow:0 0 0 3px rgba(250,45,72,.18)}
+.home-shelf{margin-top:22px}
+.home-shelf h3{margin:0 0 8px}
+.chips button{transition:background .15s,color .15s,transform .1s}
+.chips button:hover{transform:translateY(-1px)}
+.transport-btn{transition:transform .12s,box-shadow .15s,background .15s}
+.transport-btn:hover{transform:scale(1.06)}
+.transport-btn.main{box-shadow:0 8px 24px rgba(250,45,72,.35)}
+.mini{border-radius:999px}
+select,input[type=text]{border-radius:12px}
+:focus-visible{outline:2px solid rgba(252,92,125,.7);outline-offset:2px}
+body[data-theme="light"] .card{box-shadow:0 10px 28px rgba(20,20,40,.08),inset 0 1px 0 rgba(255,255,255,.6)}
 </style>
 </head>
-<body>
+<body data-view="home">
 <div class="wrap">
   <aside id="sidebar">
     <div class="side-logo">Music Player<span class="dot">.</span></div>
     <nav class="side-nav">
-      <button data-call="jumpTo" data-args='["card-home"]'>ホーム</button>
-      <button data-call="jumpTo" data-args='["card-search"]'>検索・再生</button>
-      <button data-call="jumpTo" data-args='["card-now"]'>再生中・歌詞</button>
-      <button data-call="jumpTo" data-args='["card-queue"]'>キュー</button>
-      <button data-call="jumpLibrary" data-args='["favorites"]'>お気に入り</button>
-      <button data-call="jumpLibrary" data-args='["history"]'>履歴</button>
-      <button data-call="jumpLibrary" data-args='["ranking"]'>よく聴く曲</button>
-      <button data-call="jumpTo" data-args='["card-playlists"]'>プレイリスト</button>
-      <button data-call="jumpTo" data-args='["card-local"]'>ローカルファイル</button>
-      <button data-call="jumpTo" data-args='["card-settings"]'>設定</button>
+      <button data-call="jumpTo" data-view="home" data-args='["card-home"]'>ホーム</button>
+      <button data-call="jumpTo" data-view="search" data-args='["card-search"]'>検索・再生</button>
+      <button data-call="jumpTo" data-view="now" data-args='["card-now"]'>再生中・歌詞</button>
+      <button data-call="jumpTo" data-view="queue" data-args='["card-queue"]'>キュー</button>
+      <button data-call="jumpLibrary" data-view="library" data-args='["favorites"]'>お気に入り</button>
+      <button data-call="jumpLibrary" data-view="library" data-args='["history"]'>履歴</button>
+      <button data-call="jumpLibrary" data-view="library" data-args='["ranking"]'>よく聴く曲</button>
+      <button data-call="jumpTo" data-view="playlists" data-args='["card-playlists"]'>プレイリスト</button>
+      <button data-call="jumpTo" data-view="local" data-args='["card-local"]'>ローカルファイル</button>
+      <button data-call="jumpTo" data-view="settings" data-args='["card-settings"]'>設定</button>
     </nav>
     <div class="side-label">マイプレイリスト</div>
     <div id="sidePlaylists" class="side-playlists"></div>
@@ -588,6 +646,8 @@ button:disabled{opacity:.45;pointer-events:none}
       <option value="card-settings">設定</option>
     </select>
   </header>
+    <div class="status-line" id="statusLine" role="status" aria-live="polite"></div>
+    <div class="err" id="err" role="alert" aria-live="assertive"></div>
 
   <div class="card" id="card-home">
     <div class="search suggest" style="margin-bottom:14px">
@@ -621,8 +681,6 @@ button:disabled{opacity:.45;pointer-events:none}
   </div>
 
   <div class="card" id="card-search">
-    <div class="status-line" id="statusLine" role="status" aria-live="polite"></div>
-    <div class="err" id="err" role="alert" aria-live="assertive"></div>
     <div class="queue-actions" style="margin-bottom:14px">
       <button data-call="searchAll">検索結果を見る</button>
       <button data-call="addQuery" data-args='["next"]'>次に再生</button>
@@ -768,9 +826,9 @@ button:disabled{opacity:.45;pointer-events:none}
   <div class="card" id="card-library">
     <div class="queue-head"><h2>ライブラリ</h2><span id="stats"></span></div>
     <div class="tabs" id="libraryTabs" role="tablist" aria-label="ライブラリ">
-      <button role="tab" aria-selected="true" data-tab="favorites" class="on" data-call="setLibraryTab" data-args='["favorites"]'>お気に入り</button>
-      <button role="tab" aria-selected="false" data-tab="history" data-call="setLibraryTab" data-args='["history"]'>履歴</button>
-      <button role="tab" aria-selected="false" data-tab="ranking" data-call="setLibraryTab" data-args='["ranking"]'>よく聴く曲</button>
+      <button role="tab" aria-selected="true" data-tab="favorites" class="on" data-call="setLibraryTab" data-view="library" data-args='["favorites"]'>お気に入り</button>
+      <button role="tab" aria-selected="false" data-tab="history" data-call="setLibraryTab" data-view="library" data-args='["history"]'>履歴</button>
+      <button role="tab" aria-selected="false" data-tab="ranking" data-call="setLibraryTab" data-view="library" data-args='["ranking"]'>よく聴く曲</button>
       <button role="tab" aria-selected="false" data-tab="related" data-call="setLibraryTab" data-args='["related"]'>関連曲</button>
     </div>
     <input type="text" id="libraryFilter" placeholder="ライブラリ内を検索" style="width:100%;margin-bottom:10px">
@@ -1451,6 +1509,7 @@ async function addQuery(mode){
 }
 async function searchAll(){
   const q=$('q').value.trim(); if(!q) return;
+  showView('search');
   hideSuggestions(); recordSearch(q);
   const key=q.toLowerCase(), hit=searchCache.get(key);
   if(hit){ searchResultTracks=normalizeTracks(hit,true);
@@ -2028,7 +2087,19 @@ function openYouTube(){
     window.open('https://www.youtube.com/watch?v='+encodeURIComponent(t.video_id),
       '_blank','noopener,noreferrer');
 }
-function jumpTo(id){ if(id) $(id).scrollIntoView({behavior:'smooth'}); }
+const VIEW_IDS={home:'card-home',search:'card-search',now:'card-now',queue:'card-queue',
+  library:'card-library',playlists:'card-playlists',local:'card-local',settings:'card-settings'};
+function showView(view){
+  if(!VIEW_IDS[view]) view='home';
+  document.body.dataset.view=view;
+  document.querySelectorAll('.side-nav button').forEach(b=>
+    b.classList.toggle('active',b.dataset.view===view));
+  window.scrollTo({top:0,behavior:'instant'});
+}
+function jumpTo(id){
+  const view=Object.keys(VIEW_IDS).find(k=>VIEW_IDS[k]===id);
+  if(view) showView(view);
+}
 
 /* ===== 歌詞 ===== */
 let lyricsRequest=0;
@@ -3418,6 +3489,7 @@ function bindStatic(){
   $('q').addEventListener('keydown',qKeydown);
   $('q').addEventListener('input',suggest);
   $('jump').addEventListener('change',e=>{ jumpTo(e.target.value); e.target.value=''; });
+  showView(document.body.dataset.view||'home');
   $('preservePitch').addEventListener('change',()=>{ applySpeed(); saveState(); });
   $('volume').addEventListener('input',e=>setVolume(e.target.value));
   $('pan').addEventListener('input',e=>setPan(e.target.value));

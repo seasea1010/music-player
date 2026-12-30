@@ -1078,6 +1078,8 @@ pub async fn search_tracks(
     // 主経路: Innertube（速い・JSランタイム不要）。
     // 予備: yt-dlp（30秒上限）→ Invidious。合計でもフロントの
     // タイムアウト内に収まるよう各段に上限を付ける。
+    // テストでは実ネットワークへ出ない（偽yt-dlpで検証する）
+    #[cfg(not(test))]
     match innertube_search(http, query, n).await {
         Ok(tracks) => return Ok(tracks),
         Err(e) => eprintln!("[検索] Innertube失敗、yt-dlpを試します: {e}"),
