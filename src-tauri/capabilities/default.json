@@ -1,9 +1,17 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "Music Player のメイン窓用。フロントエンドは Tauri API を一切使わない（通信は 127.0.0.1 のローカルサーバーへの fetch のみ）ため、許可する権限は無し。remote も付けない: 127.0.0.1 配信ページに Tauri API を開く理由が無く、付けるとそのオリジンで動くスクリプト全部に権限が渡ってしまうため",
+  "description": "Music Player のメイン窓用。フロントは 127.0.0.1 のローカルサーバー配信のため remote 許可が要るが、渡すのは窓の全画面切替に必要な2権限だけ（set-fullscreen / is-fullscreen）。それ以外の Tauri API は開かない",
   "identifier": "default",
-  "permissions": [],
+  "permissions": [
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen"
+  ],
   "windows": [
     "main"
-  ]
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*"
+    ]
+  }
 }
