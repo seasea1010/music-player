@@ -2770,7 +2770,11 @@ function trackButtons(t,ctx){
     +' aria-pressed="'+pinned+'" title="ダウンロードして保存">'
     +(pinned?'保存済':'DL')+'</button>'
     +'<button class="mini" data-action="pl" data-ctx="'+esc(ctx)+'" data-key="'+key+'"'
-    +' title="プレイリストに追加" aria-label="'+esc(t.title)+'をプレイリストに追加">PL＋</button>';
+    +' title="プレイリストに追加" aria-label="'+esc(t.title)+'をプレイリストに追加">PL＋</button>'
+    +((ctx==='history'||ctx==='homeRecent')
+      ?'<button class="mini" data-action="hist-remove" data-ctx="'+esc(ctx)+'" data-key="'+key+'"'
+       +' title="最近聴いた曲から外す" aria-label="'+esc(t.title)+'を最近聴いた曲から外す">×</button>'
+      :'');
 }
 function findListed(ctx,key){
   const lists={search:searchResultTracks,favorites, history:historyList,
@@ -4036,6 +4040,15 @@ document.addEventListener('click',e=>{
   else if(a==='next') addListed(ctx,key,'next');
   else if(a==='add') addListed(ctx,key,'queue');
   else if(a==='fav') favListed(ctx,key);
+  else if(a==='hist-remove'){
+    const t=findListed(ctx,key);
+    if(t){
+      const k=trackKey(t);
+      historyList=historyList.filter(h=>trackKey(h)!==k);
+      renderAll(); saveState();
+      toast('最近聴いた曲から外しました');
+    }
+  }
   else if(a==='pl') addListedToPlaylist(ctx,key);
   else if(a==='pin'){ const t=findListed(ctx,key); if(t) pinTrack(t); }
   else if(a==='chapter'){ audio.currentTime=clampNum(el.dataset.time,0,86400,0);
