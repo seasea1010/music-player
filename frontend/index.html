@@ -828,6 +828,13 @@ button:disabled,select:disabled,input:disabled{opacity:.45;cursor:not-allowed}
         <svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
         停止</button>
       <button class="icon-btn" id="favBtn" data-call="toggleFavCurrent">お気に入り</button>
+      <span class="volume-row" style="display:flex;align-items:center;gap:8px;flex:1 1 220px;min-width:200px">
+        <button class="icon-btn" id="muteBtn2" data-call="toggleMute" aria-pressed="false" title="ミュート">
+          <svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>
+          音量</button>
+        <input type="range" id="volume2" min="0" max="200" value="100" aria-label="音量" style="flex:1">
+        <span id="volumeLabel2" style="min-width:48px;text-align:right">100%</span>
+      </span>
       <button class="icon-btn" id="loopBtn" data-call="cycleRepeat" aria-pressed="false"
         title="ループ再生を切り替える（オフ→全曲→1曲）">
         <svg viewBox="0 0 24 24"><path d="M17 2.5 21 6.5l-4 4V7H8a3 3 0 0 0-3 3v1H3v-1a5 5 0 0 1 5-5h9zm-10 19-4-4 4-4v3.5h9a3 3 0 0 0 3-3v-1h2v1a5 5 0 0 1-5 5H7z"/></svg>
@@ -1709,6 +1716,12 @@ function applyVolume(){
   $('volumeLabel').textContent=volume+'%';
   $('muteBtn').classList.toggle('on',muted);
   $('muteBtn').setAttribute('aria-pressed',muted?'true':'false');
+  const v2=$('volume2');
+  if(v2&&document.activeElement!==v2) v2.value=volume;
+  const l2=$('volumeLabel2'); if(l2) l2.textContent=volume+'%';
+  const m2=$('muteBtn2');
+  if(m2){ m2.classList.toggle('on',muted);
+    m2.setAttribute('aria-pressed',muted?'true':'false'); }
 }
 let vizRunning=false, vizGrad=null, vizGradKey='';
 function drawVisualizer(){
@@ -4638,6 +4651,7 @@ function bindStatic(){
   showView(document.body.dataset.view||'home');
   $('preservePitch').addEventListener('change',()=>{ applySpeed(); saveState(); });
   $('volume').addEventListener('input',e=>setVolume(e.target.value));
+  $('volume2').addEventListener('input',e=>{ $('volume').value=e.target.value; setVolume(e.target.value); });
   $('pan').addEventListener('input',e=>setPan(e.target.value));
   $('lyricsSource').addEventListener('change',e=>setLyricsSource(e.target.value));
   $('captionTrack').addEventListener('change',e=>setLyricsSource(e.target.value));
