@@ -99,6 +99,7 @@ fn build_router(state: Arc<AppState>, index_html: Option<&'static str>) -> Route
         .route("/api/lyrics", post(api_lyrics))
         .route("/api/translate", post(api_translate))
         .route("/api/captions", post(api_captions))
+        .route("/api/spotify", post(api_spotify))
         .route("/api/sponsorblock", post(api_sponsorblock))
         .route(
             "/api/upload",
@@ -745,6 +746,124 @@ async fn api_lyrics(State(state): State<Arc<AppState>>, req: Request) -> Respons
 /// 結果はキャッシュし、同じ行を何度も翻訳しない。
 
 /// YouTube字幕トラック一覧。
+
+/// Spotifyの曲/プレイリスト/アルバムURLから曲名・アーティスト一覧を取得する。
+/// 公式APIは認証が必要なため、公開埋め込みページのデータを使う。
+async fn api_spotify(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let data = match json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let url = data.get("url").and_then(Value::as_str).unwrap_or("");
+    let Some((kind, id)) = parse_spotify_url(url) else {
+        return bad_request("SpotifyのURLとして読み取れませんでした");
+    };
+    let embed = format!("https://open.spotify.com/embed/{kind}/{id}");
+    let page = match state
+        .http
+        .get(&embed)
+        .header("User-Agent", "Mozilla/5.0")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(t) => t,
+            Err(_) => return bad_request("Spotifyから取得できませんでした"),
+        },
+        _ => return bad_request("Spotifyから取得できませんでした（非公開プレイリスト等）"),
+    };
+    let Some(start) = page.find("__NEXT_DATA__") else {
+        return bad_request("Spotifyのデータを読み取れませんでした");
+    };
+    let Some(json_start) = page[start..].find('>') else {
+        return bad_request("Spotifyのデータを読み取れませんでした");
+    };
+    let rest = &page[start + json_start + 1..];
+    let Some(json_end) = rest.find("</script>") else {
+        return bad_request("Spotifyのデータを読み取れませんでした");
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&rest[..json_end]) else {
+        return bad_request("Spotifyのデータを読み取れませんでした");
+    };
+    let entity = parsed
+        .pointer("/props/pageProps/state/data/entity")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut tracks = Vec::new();
+    let make_track = |t: &Value| -> Option<Value> {
+        let title = t
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| t.get("name").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        if title.is_empty() {
+            return None;
+        }
+        let artist = t
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let duration = t
+            .get("duration")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0)
+            .unwrap_or(0.0);
+        Some(json!({"title": title, "artist": artist, "duration": duration}))
+    };
+    if let Some(list) = entity.get("trackList").and_then(Value::as_array) {
+        for t in list.iter().take(100) {
+            if let Some(v) = make_track(t) {
+                tracks.push(v);
+            }
+        }
+    }
+    if tracks.is_empty() {
+        if let Some(v) = make_track(&entity) {
+            tracks.push(v);
+        }
+    }
+    if tracks.is_empty() {
+        return bad_request("Spotifyの曲一覧が空でした");
+    }
+    ok(json!({
+        "name": entity.get("name").and_then(Value::as_str).unwrap_or(""),
+        "tracks": tracks,
+    }))
+}
+
+fn parse_spotify_url(url: &str) -> Option<(&'static str, String)> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://open.spotify.com/")
+        .or_else(|| url.trim().strip_prefix("http://open.spotify.com/"))
+        .or_else(|| url.trim().strip_prefix("open.spotify.com/"))?;
+    let rest = rest.strip_prefix("intl-ja/").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    let kind = match parts.next()? {
+        "track" => "track",
+        "playlist" => "playlist",
+        "album" => "album",
+        _ => return None,
+    };
+    let id: String = parts
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if id.len() < 10 {
+        return None;
+    }
+    Some((kind, id))
+}
+
 async fn api_captions(State(_state): State<Arc<AppState>>, req: Request) -> Response {
     let data = match json_body(req).await {
         Ok(v) => v,

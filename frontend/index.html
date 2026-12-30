@@ -998,6 +998,8 @@ input[type=range]{--fill:50%}
       <label>再生</label>
       <div class="row">
         <label class="check"><input type="checkbox" id="optNormalize"> 音量正規化</label>
+        <label class="check"><input type="checkbox" id="optSpatial"> 空間オーディオ風（立体音響処理）</label>
+        <label>強さ <input type="range" id="spatialStrength" min="0" max="100" value="50" style="width:110px"></label>
         <label class="check"><input type="checkbox" id="optSponsor"> SponsorBlock</label>
         <label class="check"><input type="checkbox" id="optSilence"> 長い無音を飛ばす</label>
         <label class="check"><input type="checkbox" id="optVisualizer" checked> ビジュアライザー</label>
@@ -1185,6 +1187,24 @@ const DEVICE_PROFILES={
   laptop:{eq:[-3,-2,0,1,2,2,2,1,0,0],comp:{threshold:-14,ratio:2.5},trim:2}
 };
 let actx=null, gainNode=null, panNode=null, analyser=null, eqNodes=[], compNode=null;
+let spatialDry=null, spatialWet=null;
+function makeImpulse(ctx,dur,decay){
+  const rate=ctx.sampleRate, len=Math.floor(rate*dur);
+  const buf=ctx.createBuffer(2,len,rate);
+  for(let ch=0;ch<2;ch++){
+    const data=buf.getChannelData(ch);
+    for(let i=0;i<len;i++)
+      data[i]=(Math.random()*2-1)*Math.pow(1-i/len,decay);
+  }
+  return buf;
+}
+function applySpatial(){
+  if(!spatialDry||!spatialWet) return;
+  const on=$('optSpatial').checked;
+  const k=on?($('spatialStrength').value/100):0;
+  spatialWet.gain.value=k*0.55;
+  spatialDry.gain.value=1-k*0.25;
+}
 
 function uid(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,8); }
 function esc(s){ return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -1387,6 +1407,7 @@ function snapshot(){
     volume, muted, fadeSec, lyricsSource, lyricsOffset,
     pos: audio.currentTime||0, posUid:current()?current().uid:null,
     settings:{normalize:$('optNormalize').checked, sponsor:$('optSponsor').checked,
+      spatial:$('optSpatial').checked, spatialStrength:+$('spatialStrength').value,
       silence:$('optSilence').checked, visualizer:$('optVisualizer').checked,
       autoplayRelated:$('optAutoplayRelated').checked, pan:$('pan').value,
       preservePitch:$('preservePitch').checked,
@@ -1455,6 +1476,7 @@ function sanitizeState(s){
       at:clampNum(x.at,0,Number.MAX_SAFE_INTEGER,0),sec:clampNum(x.sec,0,86400,0)})):[],
     settings:{
       normalize:!!st.normalize,sponsor:!!st.sponsor,silence:!!st.silence,
+      spatial:!!st.spatial,spatialStrength:clampNum(st.spatialStrength,0,100,50),
       visualizer:st.visualizer!==false,autoplayRelated:!!st.autoplayRelated,
       pan:clampNum(st.pan,-100,100,0),preservePitch:st.preservePitch!==false,
       theme:['dark','black','light'].includes(st.theme)?st.theme:'dark',
@@ -1492,6 +1514,7 @@ async function loadState(){
   muted=s.muted; searchHistory=s.searchHistory; pinnedKeys=s.pinnedKeys; playLog=s.playLog;
   const st=s.settings;
   $('optNormalize').checked=st.normalize; $('optSponsor').checked=st.sponsor;
+  $('optSpatial').checked=st.spatial; $('spatialStrength').value=st.spatialStrength;
   $('optSilence').checked=st.silence; $('optVisualizer').checked=st.visualizer;
   $('optAutoplayRelated').checked=st.autoplayRelated;
   $('pan').value=st.pan; $('preservePitch').checked=st.preservePitch;
@@ -1542,10 +1565,19 @@ function ensureAudioGraph(){
     const pan=ctx.createStereoPanner(); pan.pan.value=($('pan').value||0)/100;
     const an=ctx.createAnalyser(); an.fftSize=256;
     const gain=ctx.createGain();
-    node.connect(comp); comp.connect(pan); pan.connect(an);
+    // 空間オーディオ風: 生成インパルス応答の残響 + 左右クロスフィード遅延。
+    // 真のDolby Atmosデコードではなく、ステレオ音源への立体音響処理。
+    const dry=ctx.createGain(); dry.gain.value=1;
+    const wet=ctx.createGain(); wet.gain.value=0;
+    const conv=ctx.createConvolver();
+    conv.buffer=makeImpulse(ctx,1.8,2.5);
+    node.connect(comp); comp.connect(pan);
+    pan.connect(dry); dry.connect(an);
+    pan.connect(conv); conv.connect(wet); wet.connect(an);
     an.connect(gain); gain.connect(ctx.destination);
     // 全部つながってから確定（失敗したら次回再試行できる）
     actx=ctx; eqNodes=eqs; compNode=comp; panNode=pan; analyser=an; gainNode=gain;
+    spatialDry=dry; spatialWet=wet; applySpatial();
     applyVolume(); applyNormalize(); drawVisualizer();
   }catch(e){
     console.warn('WebAudio初期化失敗',e);
@@ -3513,8 +3545,39 @@ function submitSearch(){
   const q=($('q').value||$('q2').value).trim(); if(!q) return;
   $('q').value=q; syncSearchInputs($('q'));
   hideSuggestions();
-  if(/^(https?:\/\/|www\.|youtu\.be\/|music\.youtube\.com\/|youtube\.com\/)/i.test(q)) playQuery();
+  if(/open\.spotify\.com\//i.test(q)) importSpotify(q);
+  else if(/^(https?:\/\/|www\.|youtu\.be\/|music\.youtube\.com\/|youtube\.com\/)/i.test(q)) playQuery();
   else searchAll();
+}
+async function importSpotify(url){
+  toast('Spotifyから曲一覧を取得中…');
+  try{
+    const d=await api('/api/spotify',{url});
+    const items=(d.tracks||[]).slice(0,50);
+    if(!items.length){ toast('Spotifyの曲が見つかりませんでした','error'); return; }
+    toast(items.length+'曲をYouTubeで探してキューに追加中…');
+    const resolved=[];
+    for(let i=0;i<items.length;i+=4){
+      const batch=items.slice(i,i+4);
+      const results=await Promise.all(batch.map(async it=>{
+        try{
+          const r=await fetchWithTimeout('/api/search?q='+
+            encodeURIComponent((it.artist?it.artist+' ':'')+it.title),{},30000);
+          const data=await r.json();
+          return (data.tracks||[])[0]||null;
+        }catch(e){ return null; }
+      }));
+      resolved.push(...results.filter(Boolean));
+    }
+    if(!resolved.length){ toast('YouTubeで見つかる曲がありませんでした','error'); return; }
+    const start=queue.length;
+    queue.push(...resolved.map(t=>cloneForQueue(t)));
+    renderAll(); saveState();
+    toast(resolved.length+'曲を追加しました');
+    playAt(start,{manual:true});
+  }catch(e){
+    toast('Spotify取り込みに失敗しました: '+e.message,'error');
+  }
 }
 function qKeydown(e){
   if(e.isComposing||composing) return;
@@ -3957,6 +4020,8 @@ function bindStatic(){
   $('lyricsSource').addEventListener('change',e=>setLyricsSource(e.target.value));
   $('captionTrack').addEventListener('change',e=>{ if(e.target.value) setLyricsSource(e.target.value); });
   $('outputDevice').addEventListener('change',e=>setOutputDevice(e.target.value));
+  $('optSpatial').addEventListener('change',()=>{ ensureAudioGraph(); applySpatial(); saveState(); });
+  $('spatialStrength').addEventListener('input',()=>{ ensureAudioGraph(); applySpatial(); saveState(); });
   $('optTranslate').addEventListener('change',()=>{ saveState(); renderLyrics(); });
   $('translateLang').addEventListener('change',()=>{ saveState(); renderLyrics(); });
   $('libraryFilter').addEventListener('input',renderLibrary);
