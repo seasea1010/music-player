@@ -148,7 +148,50 @@ jobs:
         run: |
           for target in ${{ matrix.targets }}; do
             echo "=== build $target ==="
-            cargo tauri build --target "$target" -- --locked
+            case "$target" in
+              *-apple-darwin)
+                # Mac は .app だけ作り、ad-hoc 署名してから DMG 化する
+                # （未署名 + 検疫マークだと「壊れているため開けません」になる）
+                cargo tauri build --target "$target" --bundles app -- --locked
+                ;;
+              *)
+                cargo tauri build --target "$target" -- --locked
+                ;;
+            esac
+          done
+      - name: Mac の .app に ad-hoc 署名して DMG 化
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          for target in ${{ matrix.targets }}; do
+            bundle="src-tauri/target/${target}/release/bundle"
+            app=""
+            for candidate in "$bundle"/macos/*.app; do
+              [ -d "$candidate" ] && app="$candidate"
+            done
+            if [ -z "$app" ]; then
+              echo ".app が見つかりません: $bundle/macos" >&2
+              exit 1
+            fi
+            echo "=== ad-hoc sign $app ($target) ==="
+            # 同梱 sidecar を先に署名し、その後 .app 全体を deep 署名する
+            for bin in "$app/Contents/MacOS/yt-dlp" "$app/Contents/MacOS/ffmpeg"; do
+              test -f "$bin"
+              codesign --force --sign - "$bin"
+            done
+            codesign --force --deep --sign - "$app"
+            # DMG 化の前に署名検証（壊れていたらここで落とす）
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --display --verbose=2 "$app" 2>&1 | grep -E "Signature|TeamIdentifier" || true
+            # 署名済み .app から DMG を作る
+            mkdir -p "$bundle/dmg"
+            staging="$(mktemp -d)"
+            ditto "$app" "$staging/$(basename "$app")"
+            ln -s /Applications "$staging/Applications"
+            hdiutil create -volname "Music Player" -srcfolder "$staging" \
+              -ov -format UDZO "$bundle/dmg/Music Player_${target}.dmg"
+            rm -rf "$staging"
+            ls -l "$bundle/dmg"
           done
       - name: Mac の .app を zip 化
         if: startsWith(matrix.os, 'macos')

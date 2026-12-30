@@ -71,12 +71,15 @@ cargo tauri build --locked
   （GPL ビルド）、Mac は Martin Riedl の静的ビルド（9.0.2）。
   どちらも GPL 系のため、公開配布時はライセンス条件の確認が要る
   （下の「既知の制約」参照）。
-- Mac: Developer ID 署名＋公証をしていないビルドは Gatekeeper 警告が出る
-  （「開発元を確認できないため開けません」等）。同梱 sidecar
-  （yt-dlp / ffmpeg）にも検疫マークが付いて実行を止められることがある。
+- Mac: GitHub Actions のビルドでは .app と同梱 sidecar
+  （yt-dlp / ffmpeg）に ad-hoc 署名（`codesign --force --deep --sign -`）
+  を入れて署名検証してから DMG 化する。これで未署名＋検疫マーク時の
+  「"Music Player" は壊れているため開けません」は出なくなる。
+  ただし Developer ID 署名＋公証ではないため、ダウンロード直後は
+  Gatekeeper の「開発元を確認できないため開けません」警告は出る。
   自分用は、アプリを右クリック→「開く」で一度許可するか、
   検疫マーク除去（`xattr -dr com.apple.quarantine <app>`）で回避する。
-  自己署名では警告は消えない。警告を消すには Apple Developer Program
+  警告自体を消すには Apple Developer Program
   （年99ドル）の Developer ID 署名＋公証が必要。
 - Windows: 署名していないビルドは SmartScreen 警告が出る
   （「WindowsによってPCが保護されました」）。「詳細情報」→「実行」で
