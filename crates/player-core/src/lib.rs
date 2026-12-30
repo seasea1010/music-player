@@ -237,7 +237,7 @@ impl Track {
             track: String::new(),
             video_id: video_id.to_string(),
             thumbnail: if thumbnail.is_empty() {
-                format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+                format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg")
             } else {
                 thumbnail.to_string()
             },
@@ -388,6 +388,8 @@ pub struct AppState {
     pub search_cache: TtlCache,
     pub lyrics_cache: TtlCache,
     pub sponsor_cache: TtlCache,
+    /// ストリーム直URLのキャッシュ（video_id -> URL、30分）
+    pub stream_cache: TtlCache,
     /// 起動ごとに生成するランダムトークン。
     /// HTML配信時にフロントへ埋め込み、API／メディア要求で
     /// ヘッダ（またはメディア・beacon用のクエリ）照合する。
@@ -437,6 +439,7 @@ impl AppState {
             search_cache: TtlCache::new(100),
             lyrics_cache: TtlCache::new(100),
             sponsor_cache: TtlCache::new(200),
+            stream_cache: TtlCache::new(100),
             // uuid v4 ×2 = 244bit相当の乱数。外部crate追加なしで
             // 全プラットフォーム（Android含む）で生成できる。
             api_token: format!(

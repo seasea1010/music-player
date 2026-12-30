@@ -281,8 +281,6 @@ pub fn run() {
                     .inner_size(1280.0, 900.0)
                     .min_inner_size(420.0, 640.0)
                     .resizable(true)
-                    .maximizable(true)
-                    .minimizable(true)
                     .build()?;
             }
             Ok(())

@@ -710,7 +710,7 @@ pub(crate) fn file_within(dir: &Path, name: &str) -> Option<PathBuf> {
     Some(canonical)
 }
 
-fn cached_track(config: &AppConfig, video_id: &str) -> Option<Track> {
+pub fn cached_track(config: &AppConfig, video_id: &str) -> Option<Track> {
     if !is_video_id(video_id) {
         return None;
     }
@@ -1015,6 +1015,42 @@ pub async fn suggest_keywords(http: &reqwest::Client, query: &str) -> Vec<String
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 再生用ストリーム直URLを yt-dlp で取得する（ダウンロードはしない）。
+/// m4a/AAC を優先し、WKWebView でも鳴る形式から選ぶ。
+pub async fn stream_url(config: &AppConfig, video_id: &str) -> Result<String, String> {
+    if !is_video_id(video_id) {
+        return Err("video_id が不正です".to_string());
+    }
+    let mut args = common_args(config, "default,android,ios,tv");
+    args.extend(
+        [
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acodec!=none]/best[height<=480]/best",
+            "--no-playlist",
+            "-g",
+            "--",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    args.push(format!("https://www.youtube.com/watch?v={video_id}"));
+    let stdout = run_ytdlp(config, &args, Duration::from_secs(60)).await?;
+    let url = stdout
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| l.starts_with("https://"))
+        .ok_or_else(|| "ストリームURLを取得できませんでした".to_string())?;
+    // googlevideo 等の https だけ許可（内部アドレスへの誘導防止）
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    if host.is_empty() || is_private_host(host) {
+        return Err("ストリームURLが不正です".to_string());
+    }
+    Ok(url.to_string())
 }
 
 fn runs_text(v: Option<&Value>) -> String {
