@@ -3,6 +3,7 @@
 
 use player_lyrics::TrackInput;
 use serde_json::{json, Value};
+use std::time::Duration;
 
 fn track_input(track: &Value) -> TrackInput {
     let s = |key: &str| {
@@ -50,19 +51,37 @@ fn track_input(track: &Value) -> TrackInput {
 
 /// 歌詞を取得して、Python版と同じ形のJSONで返す。
 /// `{ status: "ok"|"notfound", lines, plain, track, artist, provider, captions }`
+///
+/// 字幕一覧は歌詞取得と並行に走らせるが、歌詞が返った時点で
+/// まだ終わっていなければ短い猶予だけ待って打ち切る
+/// （字幕一覧の遅さで歌詞応答全体を遅くしない）。
+/// 字幕が要る場合はフロントが /api/captions を別途叩ける。
 pub async fn fetch_lyrics(track: &Value, source: &str) -> Result<Value, String> {
     let input = track_input(track);
-    let has_video = input.video_id.is_some();
-    let (result, captions) = tokio::join!(
-        player_lyrics::fetch_lyrics(&input, source),
-        async {
-            if has_video {
-                player_lyrics::list_caption_tracks(&input).await
-            } else {
-                Vec::new()
+    // 字幕一覧は別taskで並行実行（入力は複製して所有させる）
+    let mut captions_task = if input.video_id.is_some() {
+        let captions_input = track_input(track);
+        Some(tokio::spawn(async move {
+            player_lyrics::list_caption_tracks(&captions_input).await
+        }))
+    } else {
+        None
+    };
+    let result = player_lyrics::fetch_lyrics(&input, source).await;
+    let captions = match captions_task.as_mut() {
+        Some(task) => {
+            match tokio::time::timeout(Duration::from_millis(1000), task).await {
+                Ok(Ok(tracks)) => tracks,
+                _ => {
+                    if let Some(task) = captions_task.take() {
+                        task.abort();
+                    }
+                    Vec::new()
+                }
             }
         }
-    );
+        None => Vec::new(),
+    };
     let captions = serde_json::to_value(&captions).unwrap_or_else(|_| json!([]));
     match result {
         Some(r) => Ok(json!({
@@ -84,8 +103,18 @@ pub async fn fetch_lyrics(track: &Value, source: &str) -> Result<Value, String> 
 }
 
 /// YouTube字幕トラック一覧をJSONで返す。
-pub async fn list_captions(track: &Value) -> Value {
+/// タイムアウト時は `None`（呼び出し側でネガティブキャッシュに
+/// 入れず、次回また試せるようにするため）。
+pub async fn list_captions(track: &Value) -> Option<Value> {
     let input = track_input(track);
-    let tracks = player_lyrics::list_caption_tracks(&input).await;
-    serde_json::to_value(&tracks).unwrap_or_else(|_| json!([]))
+    if input.video_id.is_none() {
+        return Some(json!([]));
+    }
+    let tracks = tokio::time::timeout(
+        Duration::from_secs(20),
+        player_lyrics::list_caption_tracks(&input),
+    )
+    .await
+    .ok()?;
+    Some(serde_json::to_value(&tracks).unwrap_or_else(|_| json!([])))
 }

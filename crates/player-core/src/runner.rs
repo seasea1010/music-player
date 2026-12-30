@@ -78,10 +78,6 @@ pub trait YtDlpRunner: Send + Sync {
     /// 実行中のプロセスを止める。子プロセス実装では不要（dropで殺される）。
     fn cancel(&self, _process_id: &str) {}
 
-    /// ffmpeg を実行する（再生できない形式の変換用）。
-    /// 対応していない実行口は `Err` を返し、呼び出し側は変換を諦めて
-    /// 元ファイルのまま使う（Android の WebView は Opus/FLAC 等も
-    /// そのまま鳴らせるため、変換自体が不要）。
     fn run_ffmpeg<'a>(&'a self, _args: Vec<String>) -> YtDlpFuture<'a> {
         Box::pin(async { Err("この環境ではffmpeg変換に対応していません".to_string()) })
     }
@@ -106,6 +102,25 @@ pub struct ProcessYtDlpRunner {
     pub ffmpeg_path: Option<PathBuf>,
 }
 
+/// ファイルとして存在し、空でなく、（Unixでは）実行ビットが
+/// 立っているか。更新残骸を掴まないための最低限の確認。
+fn is_usable_binary(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 impl ProcessYtDlpRunner {
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
@@ -118,11 +133,13 @@ impl ProcessYtDlpRunner {
     fn ytdlp_bin(&self) -> PathBuf {
         // 更新済み yt-dlp（データフォルダ側）があればそちらを優先する。
         // 同梱 sidecar は署名・書き込み不可の問題があるので書き換えない。
+        // ただし空ファイル等、壊れた残骸は優先しない
+        // （更新途中で落ちたものを掴み続けないため）。
         let updated = self
             .base_dir
             .join("bin")
             .join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
-        if updated.is_file() {
+        if is_usable_binary(&updated) {
             return updated;
         }
         resolve_binary(&self.ytdlp_path, "YTDLP_PATH", &self.base_dir, "yt-dlp")
@@ -285,36 +302,135 @@ impl YtDlpRunner for ProcessYtDlpRunner {
             // 同梱 sidecar を直接書き換えると Mac の署名が壊れたり
             // Program Files 配下で書けなかったりするので、更新は
             // データフォルダ側（base_dir/bin/）のコピーに対して行う。
+            //
+            // 差し替えの安全策:
+            // 1. コピーは同一フォルダの一時ファイルへ書き、fsync して
+            //    --version が通ることを確認してから rename で確定する
+            //    （途中まで書けたファイルを本物として掴まない）
+            // 2. 既存の更新済みバイナリはバックアップへ退避してから
+            //    差し替え、-U 失敗・更新後の --version 失敗時は
+            //    バックアップへ戻す（壊れたまま残さない）
+            // 残る穴: -U 実行中にプロセスごと落ちた場合は復旧処理が
+            // 走らない。その場合もバックアップファイル自体は残る。
             let bin_dir = base_dir.join("bin");
-            let target = bin_dir.join(if cfg!(windows) {
+            let exe_name = if cfg!(windows) {
                 "yt-dlp.exe"
             } else {
                 "yt-dlp"
+            };
+            let target = bin_dir.join(exe_name);
+            tokio::fs::create_dir_all(&bin_dir)
+                .await
+                .map_err(|e| format!("更新先フォルダを作れません: {e}"))?;
+            // PATH 上の yt-dlp は場所が特定できないのでコピーできない
+            if !current.is_file() {
+                return Err(
+                    "yt-dlpの場所が特定できないため更新できません".to_string()
+                );
+            }
+            let unique = uuid::Uuid::new_v4().simple().to_string();
+            let tmp = bin_dir.join(if cfg!(windows) {
+                format!("yt-dlp.tmp-{unique}.exe")
+            } else {
+                format!("yt-dlp.tmp-{unique}")
             });
-            if current != target {
-                tokio::fs::create_dir_all(&bin_dir)
-                    .await
-                    .map_err(|e| format!("更新先フォルダを作れません: {e}"))?;
-                // PATH 上の yt-dlp は場所が特定できないのでコピーできない
-                if !current.is_file() {
-                    return Err(
-                        "yt-dlpの場所が特定できないため更新できません".to_string()
-                    );
-                }
-                tokio::fs::copy(&current, &target)
+            let backup = bin_dir.join(if cfg!(windows) {
+                format!("yt-dlp.bak-{unique}.exe")
+            } else {
+                format!("yt-dlp.bak-{unique}")
+            });
+            // 1) 一時ファイルへコピーして検証する
+            let staged = async {
+                tokio::fs::copy(&current, &tmp)
                     .await
                     .map_err(|e| format!("yt-dlpをコピーできません: {e}"))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = tokio::fs::set_permissions(
-                        &target,
+                    tokio::fs::set_permissions(
+                        &tmp,
                         std::fs::Permissions::from_mode(0o755),
                     )
-                    .await;
+                    .await
+                    .map_err(|e| format!("yt-dlpを実行可能にできません: {e}"))?;
+                }
+                if let Ok(file) = tokio::fs::File::open(&tmp).await {
+                    let _ = file.sync_all().await;
+                }
+                let version =
+                    run_process(tmp.clone(), vec!["--version".to_string()], "yt-dlp", true)
+                        .await?;
+                if !version.success() || version.stdout.trim().is_empty() {
+                    return Err(
+                        "コピーしたyt-dlpが起動確認できませんでした".to_string()
+                    );
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            if let Err(e) = staged {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+            // 2) 既存があれば退避してから rename で確定する
+            //    （Windows は上書き rename ができないため順序が要る）
+            let had_target = target.is_file();
+            if had_target {
+                if let Err(e) = tokio::fs::rename(&target, &backup).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(format!("既存のyt-dlpを退避できません: {e}"));
                 }
             }
-            run_process(target, vec!["-U".to_string()], "yt-dlp", true).await
+            if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+                // 退避したものを戻してから失敗を返す
+                if had_target {
+                    let _ = tokio::fs::rename(&backup, &target).await;
+                }
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("yt-dlpを配置できません: {e}"));
+            }
+            // 3) 配置したコピーに対して自己更新（-U）を掛ける
+            let updated =
+                run_process(target.clone(), vec!["-U".to_string()], "yt-dlp", true)
+                    .await;
+            let verified = match &updated {
+                Ok(output) if output.success() => {
+                    // 更新後に本当に起動できるかまで確認する
+                    match run_process(
+                        target.clone(),
+                        vec!["--version".to_string()],
+                        "yt-dlp",
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(v) => v.success() && !v.stdout.trim().is_empty(),
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if verified {
+                // 成功したらバックアップは消す
+                if had_target {
+                    let _ = tokio::fs::remove_file(&backup).await;
+                }
+                updated
+            } else {
+                // 失敗時は壊れた可能性のあるものを捨てて元へ戻す
+                let _ = tokio::fs::remove_file(&target).await;
+                if had_target {
+                    let _ = tokio::fs::rename(&backup, &target).await;
+                }
+                match updated {
+                    Ok(output) if output.success() => Err(
+                        "更新後のyt-dlpが起動確認できなかったため元に戻しました"
+                            .to_string(),
+                    ),
+                    Ok(output) => Ok(output),
+                    Err(e) => Err(e),
+                }
+            }
         })
     }
 
@@ -338,5 +454,83 @@ impl YtDlpRunner for ProcessYtDlpRunner {
             args.push("chrome".into());
         }
         args
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(path: &std::path::Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn bin_dir_entries(base: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(base.join("bin"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn update_stages_verifies_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "player-core-update-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("yt-dlp-src");
+        write_script(
+            &source,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2026.01.01; exit 0; fi\nif [ \"$1\" = \"-U\" ]; then echo '# updated' >> \"$0\"; exit 0; fi\nexit 1\n",
+        );
+        let runner = ProcessYtDlpRunner {
+            base_dir: dir.clone(),
+            ytdlp_path: Some(source),
+            ffmpeg_path: None,
+        };
+        let output = runner.update().await.unwrap();
+        assert!(output.success());
+        let target = dir.join("bin").join("yt-dlp");
+        assert!(is_usable_binary(&target));
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("# updated"));
+        // 一時ファイル・バックアップを残さない
+        assert_eq!(bin_dir_entries(&dir), vec!["yt-dlp".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_update_restores_previous_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "player-core-update-fail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let target = dir.join("bin").join("yt-dlp");
+        let original = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2025.01.01; exit 0; fi\nif [ \"$1\" = \"-U\" ]; then echo garbage > \"$0\"; exit 1; fi\nexit 1\n";
+        write_script(&target, original);
+        let runner = ProcessYtDlpRunner {
+            base_dir: dir.clone(),
+            ytdlp_path: None,
+            ffmpeg_path: None,
+        };
+        let output = runner.update().await.unwrap();
+        assert!(!output.success());
+        // -U が自分を壊しても、元のバイナリへ戻っている
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        assert_eq!(bin_dir_entries(&dir), vec!["yt-dlp".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

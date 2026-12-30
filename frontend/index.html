@@ -677,6 +677,32 @@ input[type=range]{--fill:50%}
 
 .pl-cover-fallback svg{width:62%;height:62%;fill:#fff}
 .pl-cover-sm.pl-cover-fallback svg{width:70%;height:70%}
+
+/* ===== 監査修正3: テーマ変数・レイアウト ===== */
+:root{--on-accent:#fff;--accent-2:#a259ff;--focus:#fc5c7d;--fav:#f5c542;--pin:#fc8fa5}
+body[data-theme="light"]{--on-accent:#fff;--focus:#d81b4c;--pin:#c2185b}
+.queue-head{flex-wrap:wrap;gap:8px;align-items:center}
+.queue-actions{flex-wrap:wrap;align-items:center}
+#sidebar{min-height:0}
+.side-nav,.side-label,.side-now{flex:none}
+.side-playlists{flex:1 1 auto;min-height:0}
+.side-playlists button.on{background:var(--grad-soft);color:var(--text);font-weight:700;
+  box-shadow:inset 0 0 0 1px var(--border)}
+.fav{color:var(--fav)!important}
+.pin-badge{color:var(--pin)}
+input[type=checkbox]{accent-color:var(--accent)}
+:focus-visible{outline-color:var(--focus)}
+.spinner{border-top-color:var(--focus)}
+#seekBar:focus-visible,#lyrics .line:focus-visible,.lyrics-full .line:focus-visible,
+#queue .qtitle:focus-visible{outline-color:var(--focus)}
+.pl-row.drop-before{box-shadow:inset 0 2px 0 var(--focus)}
+.pl-row.drop-after{box-shadow:inset 0 -2px 0 var(--focus)}
+input[type=range]{background:linear-gradient(90deg,var(--accent),var(--accent-2) var(--fill,0%),var(--track) var(--fill,0%))}
+button.primary,.seg button.on,.tabs button.on,.mini.on,.pl-play,.pl-smart button.on,
+.search>button,#card-playlists .row>button:not(.mini){color:var(--on-accent)}
+.radio-on{background:var(--grad)!important;color:var(--on-accent)!important;border-color:transparent!important}
+button:disabled,select:disabled,input:disabled{opacity:.45;cursor:not-allowed}
+@media (max-width:1179px){#sidebar{display:block}.side-playlists{flex:none}}
 </style>
 </head>
 <body data-view="home">
@@ -961,7 +987,7 @@ input[type=range]{--fill:50%}
       <select id="playlistSelect" class="grow" aria-label="プレイリストを選ぶ"></select>
       <button class="mini" data-call="duplicatePlaylist">複製</button>
       <button class="mini" id="playlistRenameBtn" data-call="renamePlaylist">名前変更</button>
-      <button class="mini" data-call="changePlaylistIcon">アイコン</button>
+      <button class="mini" id="playlistIconBtn" data-call="changePlaylistIcon">アイコン</button>
       <button class="mini" id="playlistDeleteBtn" data-call="deletePlaylist">削除</button>
     </div>
     <div id="playlistDetail"></div>
@@ -1014,7 +1040,7 @@ input[type=range]{--fill:50%}
       <label>プライバシー・通信</label>
       <div class="row">
         <label class="check"><input type="checkbox" id="optSuggest" checked> 検索候補を出す（入力中の文字を送信）</label>
-        <label class="check"><input type="checkbox" id="optHistory" checked> 再生履歴を保存</label>
+        <label class="check"><input type="checkbox" id="optHistory" checked> 再生履歴・再生回数・検索履歴を保存</label>
         <label class="check"><input type="checkbox" id="optLyrics" checked> 歌詞を自動取得</label>
         <label class="check"><input type="checkbox" id="optPrefetch" checked> 次の曲を先読み</label>
       </div>
@@ -1087,13 +1113,13 @@ input[type=range]{--fill:50%}
       <label>起動・窓</label>
       <div class="row">
         <label class="check"><input type="checkbox" id="optRestore" checked> 前回のキューと再生位置を復元</label>
-        <label class="check"><input type="checkbox" id="optOnTop"> 常に最前面（アプリ窓のみ）</label>
+        <label class="check"><input type="checkbox" id="optOnTop"> <span id="optOnTopLabel">常に最前面（アプリ窓のみ）</span></label>
       </div>
       <div class="row" style="margin-top:10px">
-        <button class="mini" data-call="setWindowSize" data-args='[1280, 900]'>窓: 大</button>
-        <button class="mini" data-call="setWindowSize" data-args='[980, 820]'>窓: 中</button>
-        <button class="mini" data-call="setWindowSize" data-args='[760, 980]'>窓: 縦長</button>
-        <button class="mini" data-call="setWindowSize" data-args='[520, 760]'>窓: ミニ</button>
+        <button class="mini window-size-btn" data-call="setWindowSize" data-args='[1280, 900]'>窓: 大</button>
+        <button class="mini window-size-btn" data-call="setWindowSize" data-args='[980, 820]'>窓: 中</button>
+        <button class="mini window-size-btn" data-call="setWindowSize" data-args='[760, 980]'>窓: 縦長</button>
+        <button class="mini window-size-btn" data-call="setWindowSize" data-args='[520, 760]'>窓: ミニ</button>
       </div>
     </div>
     <div class="group">
@@ -1162,7 +1188,9 @@ let silenceToastUid = null, endedAtQueueEnd = false;
 let userPlayIntent = false, suppressErrorUntil = 0, lastErrorKey = '';
 let eqBands = [0,0,0,0,0,0,0,0,0,0];
 let searchHistory=[], pinnedKeys=[], playLog=[], offlineOnly=false, radioOn=false;
-let suppressUnloadSave=false, sleepTimerId=null, lastPosForStats=null;
+let suppressUnloadSave=false, sleepTimerId=null, sleepTickId=null, lastPosForStats=null;
+let stateReady=false, stateLoadFailed=false, stateDataLoaded=false, relatedForUid=null, pendingRestore=null;
+let fadeInUid=null, fadeInAt=0, lastErrorAt=0, shuffleOverride=null;
 const EQ_FREQS = [31,62,125,250,500,1000,2000,4000,8000,16000];
 const EQ_PRESETS = {
   flat:[0,0,0,0,0,0,0,0,0,0],
@@ -1231,25 +1259,52 @@ function setStatus(msg){
   else { el.innerHTML=''; el.classList.remove('show'); }
 }
 let searchBusy=0, playBusy=0;
+const fetchLabels=new Map(); let fetchSeq=0;
 function setFetchBusy(delta){ setSearchBusy(delta); }
 function setSearchBusy(delta){
   searchBusy=Math.max(0,searchBusy+delta);
   const busy=searchBusy>0;
-  document.querySelectorAll('#card-search .search>button, #card-search .queue-actions button')
+  // 長い取得中でも再生・キュー操作などは止めない。検索ボタンだけ無効化する
+  document.querySelectorAll('#card-home .search>button, #card-search .search>button')
     .forEach(b=>{ b.disabled=busy; b.setAttribute('aria-disabled',busy?'true':'false'); });
   $('card-search').setAttribute('aria-busy',busy?'true':'false');
+  $('card-home').setAttribute('aria-busy',busy?'true':'false');
 }
 function beginFetch(label){
-  if(searchBusy>0){ toast('取得中です。少しお待ちください'); return false; }
-  setErr(''); setStatus(label); setSearchBusy(1); return true;
+  // 同時取得を許可する（新しい検索が古い検索を世代で上書きする）。
+  // 戻り値トークンで endFetch を冪等にする
+  const token=++fetchSeq;
+  fetchLabels.set(token,label||'取得中…');
+  setErr(''); setStatus(label); setSearchBusy(1); return token;
 }
-function endFetch(){ setStatus(''); setSearchBusy(-1); }
+function endFetch(token){
+  if(token!=null){
+    if(!fetchLabels.has(token)) return;
+    fetchLabels.delete(token);
+  }else{
+    const last=[...fetchLabels.keys()].pop();
+    if(last!=null) fetchLabels.delete(last);
+  }
+  setSearchBusy(-1);
+  const labels=[...fetchLabels.values()];
+  setStatus(labels.length?labels[labels.length-1]:'');
+}
 let pendingPlayUid=null;
 function setPlayBusy(delta){
   playBusy=Math.max(0,playBusy+delta);
   const busy=playBusy>0;
-  document.querySelectorAll('#playPauseBtn,.transport-btn,.list-item .btn-play,#queue [data-qaction="play"]')
-    .forEach(b=>{ b.disabled=busy; b.setAttribute('aria-disabled',busy?'true':'false'); });
+  // 一時停止・停止は取得キャンセル手段として常に押せるようにする。
+  // 無効化は準備中の曲の再生ボタンだけに絞る
+  document.querySelectorAll('.list-item .btn-play,#queue [data-qaction="play"]')
+    .forEach(b=>{
+      const li=b.closest('li');
+      const isPending=busy&&pendingPlayUid&&(
+        b.dataset.key===pendingPlayUid||
+        (li&&queue[+li.dataset.i]&&queue[+li.dataset.i].uid===pendingPlayUid));
+      b.disabled=!!isPending;
+      b.setAttribute('aria-disabled',isPending?'true':'false');
+    });
+  const now=$('card-now'); if(now) now.setAttribute('aria-busy',busy?'true':'false');
   if(!busy) pendingPlayUid=null;
 }
 const EMPTY_ICON='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l10-2v11" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/></svg>';
@@ -1427,6 +1482,8 @@ function snapshot(){
 }
 function flushSave(){
   clearTimeout(saveTimer); saveTimer=null;
+  // 読み込み完了前・読み込み失敗時は空状態でサーバーを上書きしない
+  if(!stateReady||stateLoadFailed||suppressUnloadSave) return;
   lastSaveAt=Date.now(); lastSavedPos=audio.currentTime||0;
   const s=snapshot();
   const body=JSON.stringify({state:s});
@@ -1437,6 +1494,7 @@ function flushSave(){
     body}).catch(()=>{});
 }
 function saveState(){
+  if(!stateReady||stateLoadFailed||suppressUnloadSave) return;
   // デバウンス飢餓防止: 最長2秒で必ず書き出す
   if(Date.now()-lastSaveAt>=2000){ flushSave(); return; }
   clearTimeout(saveTimer);
@@ -1470,7 +1528,7 @@ function sanitizeState(s){
     outputDevice:['flat','earpods','fsbthd01','airpods','earbuds','headphones','speaker','car','tv','phone','laptop'].includes(s.outputDevice)?s.outputDevice:'flat',
     volume:clampNum(s.volume,0,200,100), muted:!!s.muted,
     fadeSec:clampNum(s.fadeSec,-1,12,0),
-    lyricsSource:/^(auto|lrclib|musixmatch|netease|kugou|qq|kuwo|genius|vocadb|utanet|jlyric|petitlyrics|lyricsovh|azlyrics|vagalume|letras|description|captions:[A-Za-z0-9_.-]+)$/.test(s.lyricsSource||'')?s.lyricsSource:'auto',
+    lyricsSource:/^(auto|lrclib|musixmatch|netease|kugou|qq|kuwo|genius|vocadb|utanet|jlyric|petitlyrics|lyricsovh|azlyrics|vagalume|letras|description|captions-auto|captions:[A-Za-z0-9_.-]+)$/.test(s.lyricsSource||'')?s.lyricsSource:'auto',
     lyricsOffset:clampNum(s.lyricsOffset,-10,10,0),
     pos:clampNum(s.pos,0,86400,0), posUid:capStr(s.posUid,64),
     searchHistory:Array.isArray(s.searchHistory)?s.searchHistory.filter(x=>typeof x==='string').map(x=>x.slice(0,200)).slice(0,30):[],
@@ -1494,13 +1552,49 @@ function sanitizeState(s){
       offlineOnly:!!st.offlineOnly}};
 }
 async function loadState(){
-  let server=null, local=null;
-  try{ const r=await fetchWithTimeout('/api/state',{},15000); const d=await r.json(); server=d.state; }catch(e){}
-  try{ local=JSON.parse(localStorage.getItem('disco-apple-player')||'null'); }catch(e){}
+  let server=null, local=null, serverOk=false, serverHadState=false, localOk=false;
+  try{
+    const r=await fetchWithTimeout('/api/state',{},15000);
+    if(!r.ok) throw new Error('state http '+r.status);
+    const d=await r.json();
+    if(!d||typeof d!=='object') throw new Error('state bad response');
+    serverOk=true; serverHadState=!!d.state; server=d.state;
+  }catch(e){ serverOk=false; }
+  try{
+    const raw=localStorage.getItem('disco-apple-player');
+    if(raw){ local=JSON.parse(raw); localOk=!!sanitizeState(local); }
+    else localOk=true; // ローカルに何も無いのは正常（初回）
+  }catch(e){ localOk=false; }
   server=sanitizeState(server); local=sanitizeState(local);
   const s=!server?local:!local?server
     :((local.savedAt||0)>(server.savedAt||0)?local:server);
-  if(!s) return;
+  if(!s){
+    // サーバー取得に成功して空なら初回起動として保存を許可する。
+    // 取得失敗で手元にも無い場合は、空状態の上書きを防ぐため保存を止める
+    if(serverOk&&!serverHadState){ stateReady=true; return; }
+    if(serverOk&&serverHadState&&!local){
+      // サーバーに状態はあるが読めなかった（壊れている等）
+      stateLoadFailed=true; stateReady=true;
+      setErr('保存データを読み込めなかったため、上書き防止で自動保存を止めています。再読み込みしてみてください');
+      toast('保存データを読み込めませんでした。自動保存を止めています','error');
+      return;
+    }
+    if(!serverOk&&!local){
+      stateLoadFailed=true; stateReady=true;
+      setErr('保存データを取得できなかったため、上書き防止で自動保存を止めています。接続を確認して再読み込みしてください');
+      toast('保存データを取得できませんでした。自動保存を止めています','error');
+      return;
+    }
+    stateReady=true; return;
+  }
+  stateDataLoaded=true;
+  if(!serverOk||(serverHadState&&!server)){
+    // ローカルで復旧できても、サーバー側が新しい可能性があるため
+    // 上書き防止で自動保存を止める（再読み込みで復旧する）
+    stateLoadFailed=true;
+    setErr('サーバーの保存データを取得できなかったため、上書き防止で自動保存を止めています。接続を確認して再読み込みしてください');
+    toast('この端末の控えで起動しました。自動保存を止めています','error');
+  }
   queue=s.queue; currentIndex=s.currentIndex;
   if(s.currentUid){
     const i=queue.findIndex(t=>t.uid===s.currentUid);
@@ -1535,15 +1629,24 @@ async function loadState(){
   if(!st.restore){ queue=[]; currentIndex=-1; }
   $('volume').value=volume;
   if(shuffleOn) syncShuffleOrder();
-  if(st.onTop&&window.pywebview&&window.pywebview.api) setOnTop(true);
-  if(current() && current().file){
-    const restoreUid=current().uid;
-    audio.src=mediaUrl(current());
+  stateReady=true;
+  if(st.onTop) setOnTop(true);
+  const cur=current();
+  if(st.restore&&cur&&s.pos>0&&(!s.posUid||s.posUid===cur.uid))
+    pendingRestore={uid:cur.uid,pos:s.pos};
+  if(cur&&(cur.file||cur.video_id)){
+    // ローカルファイルでもストリーム曲でも前回位置を復元する（再生はしない）
+    const restoreUid=cur.uid;
+    audio.src=cur.file?mediaUrl(cur):streamUrl(cur);
     audio.addEventListener('loadedmetadata',function once(){
       audio.removeEventListener('loadedmetadata',once);
-      if(s.pos && (!s.posUid||s.posUid===restoreUid)
-         && current() && current().uid===restoreUid)
-        audio.currentTime=Math.min(s.pos, Math.max(0,(audio.duration||s.pos)-0.5));
+      if(pendingRestore&&pendingRestore.uid===restoreUid
+         &&current()&&current().uid===restoreUid
+         &&(audio.paused||audio.currentTime<pendingRestore.pos-2)){
+        try{ audio.currentTime=Math.min(pendingRestore.pos,
+          Math.max(0,(audio.duration||pendingRestore.pos)-0.5)); }catch(e){}
+        pendingRestore=null;
+      }
       renderNow();
     });
   }
@@ -1663,6 +1766,7 @@ function switchToCacheWhenReady(t,uid){
     const pos=audio.currentTime||0;
     const idx=queue.findIndex(x=>x.uid===uid);
     if(idx>=0) queue[idx]=Object.assign({},prepared,{uid});
+    syncTrackFile(Object.assign({},prepared,{uid}));
     audio.src=mediaUrl(prepared);
     applySpeed();
     const restore=()=>{
@@ -1681,43 +1785,74 @@ function withUid(t,fresh){
   return n||Object.assign({},t,{uid:uid()});
 }
 function cloneForQueue(t){ return withUid(t,true); }
+/* file/duration 等の実体情報を、同じ曲が載っている全リストへ同期する */
+function syncTrackFile(prepared){
+  if(!prepared) return;
+  const k=trackKey(prepared);
+  const apply=list=>{ if(!Array.isArray(list)) return;
+    list.forEach((x,i)=>{ if(x&&trackKey(x)===k){
+      const merged=Object.assign({},x,prepared,{uid:x.uid});
+      if(!merged.file&&x.file){ merged.file=x.file; merged.area=x.area; }
+      if(!merged.duration&&x.duration) merged.duration=x.duration;
+      if(!merged.thumbnail&&x.thumbnail) merged.thumbnail=x.thumbnail;
+      list[i]=merged;
+    }}); };
+  apply(queue); apply(favorites); apply(historyList);
+  apply(relatedTracks); apply(searchResultTracks);
+  playlists.forEach(pl=>apply(pl.tracks));
+  rebuildFavKeys();
+}
 async function resolveQuery(query, playlist){
   return api('/api/resolve',{query,playlist:!!playlist});
 }
 function recordSearch(q){
+  if(!$('optHistory').checked) return;
   if(!q||/^https?:\/\//i.test(q)) return;
   searchHistory=[q,...searchHistory.filter(x=>x!==q)].slice(0,30);
   renderSearchHistory(); saveState();
 }
 async function playQuery(){
-  const q=$('q').value.trim(); if(!q) return;
+  const q=$('q').value.trim(); if(!q){ setErr('曲名かURLを入力してください'); return; }
   hideSuggestions(); recordSearch(q);
-  if(!beginFetch('取得中…')) return;
+  const ft=beginFetch('取得中…');
   try{
     const d=await resolveQuery(q,false);
     const tracks=normalizeTracks(d.tracks,true);
     if(!tracks.length) throw new Error('曲が見つかりませんでした');
     if(/^https?:\/\//i.test(q)){ $('q').value=tracks[0].title; syncSearchInputs($('q')); }
     queue.splice(currentIndex+1,0,...tracks);
-    endFetch();
+    endFetch(ft); setErr('');
     await playAt(currentIndex+1,{manual:true});
-  }catch(e){ endFetch(); setErr(e.message); }
+  }catch(e){ endFetch(ft); setErr(e.message); }
 }
 async function addQuery(mode){
   const q=$('q').value.trim(); if(!q){ setErr('曲名かURLを入力してください'); return; }
   hideSuggestions(); recordSearch(q);
-  if(!beginFetch('取得中…')) return;
+  const ft=beginFetch('取得中…');
   try{
     const d=await resolveQuery(q,mode==='playlist');
-    endFetch();
     const tracks=normalizeTracks(d.tracks,true);
     if(!tracks.length) throw new Error('曲が見つかりませんでした');
     if(/^https?:\/\//i.test(q)){ $('q').value=tracks[0].title; syncSearchInputs($('q')); }
+    endFetch(ft); setErr('');
+    if(mode==='playlist'){
+      // 文言どおり、実際にプレイリストを作る（キューには入れない）
+      const suggested=(d.name||tracks[0].title||'プレイリスト').trim().slice(0,200);
+      const typed=prompt('新しいプレイリストの名前',suggested);
+      if(typed===null){ toast('プレイリスト作成をキャンセルしました'); return; }
+      const name=uniquePlaylistName(typed.trim()||suggested);
+      playlists.push({id:uid(),name,tracks,
+        icon:autoPlaylistIcon(name),iconManual:false});
+      smartView=null; renderPlaylists(name); renderHome(); saveState();
+      toast('プレイリスト「'+name+'」を作成しました（'+tracks.length+'曲）');
+      showView('playlists');
+      return;
+    }
     if(mode==='next') queue.splice(currentIndex+1,0,...tracks);
     else queue.push(...tracks);
     toast(tracks.length+'曲を追加しました');
     if(currentIndex<0) await playAt(0,{manual:true}); else { renderQueue(); saveState(); }
-  }catch(e){ endFetch(); setErr(e.message); }
+  }catch(e){ endFetch(ft); setErr(e.message); }
 }
 let searchFilter='all';
 function setSearchFilter(f){
@@ -1726,26 +1861,31 @@ function setSearchFilter(f){
     b.classList.toggle('on',JSON.parse(b.dataset.args||'[]')[0]===f));
   if($('q').value.trim()) searchAll();
 }
+let searchRequest=0;
 async function searchAll(){
-  const q=$('q').value.trim(); if(!q) return;
+  const q=$('q').value.trim(); if(!q){ setErr('検索キーワードを入力してください'); return; }
   showView('search');
   hideSuggestions(); recordSearch(q);
-  const key=q.toLowerCase(), hit=searchCache.get(key);
+  const filter=searchFilter;
+  const key=filter+'|'+q.toLowerCase(), hit=searchCache.get(key);
+  const req=++searchRequest;
   if(hit){ searchResultTracks=normalizeTracks(hit,true);
-    renderTrackList($('searchResults'),searchResultTracks,'search'); return; }
-  if(!beginFetch('検索中…')) return;
+    setErr(''); renderTrackList($('searchResults'),searchResultTracks,'search'); return; }
+  const ft=beginFetch('検索中…');
   try{
-    const suffix={song:' 曲',artist:' アーティスト',album:' アルバム',playlist:' プレイリスト'}[searchFilter]||'';
-    const d=await dedupe('search:'+key+':'+searchFilter,async()=>{
+    const suffix={song:' 曲',artist:' アーティスト',album:' アルバム',playlist:' プレイリスト'}[filter]||'';
+    const d=await dedupe('search:'+key,async()=>{
       const r=await fetchWithTimeout('/api/search?q='+encodeURIComponent(q+suffix),{},45000);
       const j=await r.json(); if(!j.ok) throw new Error(j.error);
       return j;
     });
     searchCache.set(key,d.tracks);
+    if(req!==searchRequest) return; // 古い検索結果で新しい表示を上書きしない
     searchResultTracks=normalizeTracks(d.tracks,true);
+    setErr('');
     renderTrackList($('searchResults'),searchResultTracks,'search');
-  }catch(e){ setErr('検索できなかったよ: '+(e.message||e)); }
-  finally{ endFetch(); }
+  }catch(e){ if(req===searchRequest) setErr('検索できなかったよ: '+(e.message||e)); }
+  finally{ endFetch(ft); }
 }
 const prepareInflight=new Map();
 function prepareTrack(t){
@@ -1756,11 +1896,17 @@ function prepareTrack(t){
   const pr=(async()=>{
     try{
       const d=await api('/api/prepare',{track:t});
-      return Object.assign({},t,normalizeTrack(d.track,false)||{},{uid:t.uid});
+      const prepared=Object.assign({},t,normalizeTrack(d.track,false)||{},{uid:t.uid});
+      syncTrackFile(prepared);
+      return prepared;
     }catch(e){
+      // 同じ内容の即時再送はしない。少し待って1回だけ再試行する
       if(t.url||t.video_id){
+        await new Promise(r=>setTimeout(r,900));
         const d=await api('/api/prepare',{track:Object.assign({},t,{file:''})});
-        return Object.assign({},t,normalizeTrack(d.track,false)||{},{uid:t.uid});
+        const prepared=Object.assign({},t,normalizeTrack(d.track,false)||{},{uid:t.uid});
+        syncTrackFile(prepared);
+        return prepared;
       }
       throw e;
     }
@@ -1799,7 +1945,8 @@ function syncShuffleOrder(){
 function nextCandidateIndex(fromIdx, manual, forFailure, peek){
   if(!queue.length) return -1;
   if(!manual && !forFailure && repeatMode==='one') return fromIdx;
-  if(shuffleOn && queue.length>1){
+  const effectiveShuffle=shuffleOverride===null?shuffleOn:shuffleOverride;
+  if(effectiveShuffle && queue.length>1){
     syncShuffleOrder();
     const fromUid=queue[fromIdx]?queue[fromIdx].uid:null;
     let pos=fromUid?shuffleOrder.indexOf(fromUid):shufflePos;
@@ -1837,8 +1984,9 @@ function refreshSponsor(force){
 function countPlay(t){
   if(lastCountedUid===t.uid) return;
   lastCountedUid=t.uid;
+  if(!$('optHistory').checked) return; // 履歴オフ時は再生回数も数えない
   const k=trackKey(t); playCounts[k]=(playCounts[k]||0)+1;
-  if($('optHistory').checked){
+  {
     historyList=[Object.assign({},t),...historyList.filter(h=>trackKey(h)!==k)].slice(0,100);
     playLog.push({key:k,title:t.title,artist:t.artist||'',at:Date.now(),sec:0});
     if(playLog.length>500) playLog=playLog.slice(-500);
@@ -1847,7 +1995,10 @@ function countPlay(t){
 async function playAt(index, opts){
   if(typeof opts==='boolean') opts={keepPos:opts};
   opts=opts||{};
-  if(index<0||index>=queue.length) return;
+  if(index<0||index>=queue.length){
+    if(opts&&opts.manual) toast('曲が見つかりませんでした','error');
+    return;
+  }
   ensureAudioGraph();
   const targetUid0=queue[index].uid;
   if(playBusy>0&&pendingPlayUid&&pendingPlayUid===targetUid0) return; // 二重クリック無効
@@ -1856,7 +2007,7 @@ async function playAt(index, opts){
   pendingPlayUid=targetUid;
   const prevUid=current()?current().uid:null;
   let t=queue[index];
-  setErr(''); setPlayBusy(1);
+  setErr(''); pendingPlayUid=targetUid; setPlayBusy(1);
   const canStream=!t.file&&t.video_id&&!opts.keepPos;
   if(canStream){
     setStatus('再生を準備中… '+t.title);
@@ -1886,6 +2037,12 @@ async function playAt(index, opts){
   const idx=queue.findIndex(x=>x.uid===targetUid); // キュー更新はuidで引き直す
   if(idx<0) return;
   queue[idx]=t; currentIndex=idx;
+  if(prevUid!==targetUid){
+    // 前の曲の関連曲・字幕・Sponsor区間を新しい曲へ持ち越さない
+    relatedTracks=[]; relatedForUid=null; captionTracks=[];
+    sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null;
+  }
+  syncTrackFile(t);
   if(prevUid && prevUid!==targetUid && !opts.fromHistory){
     playHistory.push(prevUid);
     if(playHistory.length>100) playHistory=playHistory.slice(-100);
@@ -1895,10 +2052,20 @@ async function playAt(index, opts){
   silenceSince=0; silenceToastUid=null; endedAtQueueEnd=false;
   audio.src=t.file?mediaUrl(t):streamUrl(t);
   if(!t.file&&t.video_id) switchToCacheWhenReady(t,targetUid);
-  if(!opts.keepPos) audio.currentTime=0;
+  if(opts.keepPos&&pendingRestore&&pendingRestore.uid===targetUid){
+    const pos=pendingRestore.pos; pendingRestore=null;
+    const seekRestore=()=>{
+      if(!current()||current().uid!==targetUid) return;
+      try{ audio.currentTime=Math.min(pos,Math.max(0,(audio.duration||pos)-0.5)); }catch(e){}
+    };
+    if(audio.readyState>=1) seekRestore();
+    else audio.addEventListener('loadedmetadata',seekRestore,{once:true});
+  }else if(!opts.keepPos){ audio.currentTime=0; if(pendingRestore&&pendingRestore.uid===targetUid) pendingRestore=null; }
   applySpeed();
   // クロスフェード中は無音から始めて、再生成功後にフェードイン
-  const doFadeIn=fadeInToken===token; fadeInToken=0;
+  const doFadeIn=!!fadeInUid&&(fadeInUid===targetUid||fadeInUid==='__next__')
+    &&Date.now()-fadeInAt<10000;
+  fadeInUid=null; fadeInToken=0;
   if(doFadeIn && gainNode) gainNode.gain.value=0; else applyVolume();
   userPlayIntent=true;
   try{
@@ -1918,21 +2085,23 @@ async function playAt(index, opts){
     return;
   }
   if(token!==playRequest) return;
-  consecutiveFailures=0; delete t._prepareRetried;
+  consecutiveFailures=0; delete t._prepareRetried; delete t._streamRetried;
+  lastErrorKey=''; lastErrorAt=0; setErr('');
   playStartedAt=Date.now(); lastPosForStats=audio.currentTime||0;
   countPlay(t);
   refreshSponsor(false);
   renderAll(); saveState(); notifyTrack(t); applyAppearance();
   prefetch45Uid=null; loadLyrics(); loadRelated(); preloadNext();
-  if(doFadeIn) fadeIn(token);
+  if(doFadeIn) fadeIn(token,targetUid);
 }
-function fadeIn(token){
+function fadeIn(token,uidForFade){
   if(!gainNode){ applyVolume(); return; }
   const trim=(DEVICE_PROFILES[outputDevice]||DEVICE_PROFILES.flat).trim||0;
   const target=muted?0:(volume/100)*Math.pow(10,trim/20), t0=performance.now();
   const dur=Math.max(50,effectiveFadeSec()*500);
   (function step(){
-    if(token!==playRequest || audio.paused){ applyVolume(); return; }
+    if(token!==playRequest || audio.paused
+       ||(uidForFade&&(!current()||current().uid!==uidForFade))){ applyVolume(); return; }
     const p=(performance.now()-t0)/dur;
     if(p>=1){ applyVolume(); return; }
     gainNode.gain.value=target*Math.sin(p*Math.PI/2);
@@ -1951,7 +2120,8 @@ function nextCandidates(){
     if(repeatMode==='one') break;
     idx=nextCandidateIndex(idx,false,false,true);
   }
-  if(!out.length&&$('optAutoplayRelated').checked&&relatedTracks.length)
+  if(!out.length&&$('optAutoplayRelated').checked&&relatedTracks.length
+     &&current()&&relatedForUid===current().uid)
     out.push(relatedTracks[0]);
   return out;
 }
@@ -1969,6 +2139,7 @@ async function prefetchNext(){
       const i=queue.findIndex(x=>x.uid===t.uid);
       if(i>=0&&!queue[i].file){
         queue[i]=Object.assign({},queue[i],prepared,{uid:t.uid});
+        syncTrackFile(Object.assign({},prepared,{uid:t.uid}));
         renderQueue(); saveState();
       }
       if(n===0&&prepared.file){
@@ -1985,6 +2156,7 @@ async function prefetchNext(){
 function preloadNext(){ prefetchNext(); }
 const playNowBusy=new Set();
 async function playTrackNow(t){
+  shuffleOverride=null;
   const k=trackKey(t);
   if(playNowBusy.has(k)) return;
   playNowBusy.add(k);
@@ -1994,6 +2166,7 @@ async function playTrackNow(t){
   }finally{ playNowBusy.delete(k); }
 }
 function addTrack(t,mode){
+  shuffleOverride=null;
   const item=cloneForQueue(t);
   if(mode==='next') queue.splice(currentIndex+1,0,item); else queue.push(item);
   toast('追加しました: '+t.title); renderQueue(); saveState();
@@ -2001,7 +2174,8 @@ function addTrack(t,mode){
 }
 function togglePlay(){ audio.paused?resumeTrack():pauseTrack(); }
 function pauseTrack(){
-  fadeToken++; fadeInToken=0; playRequest++; userPlayIntent=false; silenceSince=0;
+  if(!queue.length){ toast('曲を選択してください'); return; }
+  fadeToken++; fadeInToken=0; fadeInUid=null; playRequest++; userPlayIntent=false; silenceSince=0;
   setStatus('');
   audio.pause(); applyVolume(); renderNow(); saveState();
 }
@@ -2011,7 +2185,7 @@ async function resumeTrack(){
   // キュー最後で止まった後は先頭（シャッフル時は順序の先頭）から再開
   if(endedAtQueueEnd || audio.ended){
     endedAtQueueEnd=false;
-    if(shuffleOn && queue.length>1){
+    if((shuffleOverride===null?shuffleOn:shuffleOverride) && queue.length>1){
       rebuildShuffleOrder(true);
       const first=queue.findIndex(t=>t.uid===shuffleOrder[0]);
       return playAt(first>=0?first:0,{manual:true});
@@ -2020,21 +2194,26 @@ async function resumeTrack(){
   }
   if(!current()) return playAt(0,{manual:true});
   if(!audio.src) return playAt(currentIndex,{manual:true,keepPos:true});
+  // 起動時復元したストリーム曲は、再生開始時にキャッシュ切替も仕掛ける
+  const cur=current();
+  if(cur&&!cur.file&&cur.video_id&&audio.src.includes('/api/stream'))
+    switchToCacheWhenReady(cur,cur.uid);
   userPlayIntent=true;
   try{ await audio.play(); }
   catch(e){ if(!(e&&e.name==='AbortError')) setErr('再生できませんでした: '+e.message,'error'); }
   renderNow();
 }
 function stopTrack(){
-  fadeToken++; fadeInToken=0; playRequest++; userPlayIntent=false; silenceSince=0;
+  if(!current()&&!queue.length){ toast('曲を選択してください'); return; }
+  fadeToken++; fadeInToken=0; fadeInUid=null; playRequest++; userPlayIntent=false; silenceSince=0;
   setStatus('');
   endedAtQueueEnd=false;
   audio.pause(); audio.currentTime=0; applyVolume(); renderNow(); saveState();
 }
 async function nextTrack(manual){
-  if(!queue.length) return;
+  if(!queue.length){ if(manual) toast('キューに曲がありません'); return; }
   if(!manual && repeatMode==='one' && current()){
-    audio.currentTime=0; lastCountedUid=null;
+    audio.currentTime=0; lastCountedUid=null; endedAtQueueEnd=false;
     userPlayIntent=true;
     try{ await audio.play(); countPlay(current()); }
     catch(e){ if(!(e&&e.name==='AbortError')) setErr('再生できませんでした: '+e.message,'error'); }
@@ -2042,13 +2221,20 @@ async function nextTrack(manual){
   }
   let idx=nextCandidateIndex(currentIndex,manual,false);
   if(idx<0){
-    if(!manual && radioOn){
+    if(manual){
+      // 最後の曲で手動「次へ」しても再生位置・再生状態を失わない
+      toast('キューの最後の曲です');
+      return;
+    }
+    if(radioOn){
       const items=await loadRelated(true);
       const known=new Set(queue.map(trackKey));
       const add=items.filter(t=>!known.has(trackKey(t))).slice(0,10).map(t=>cloneForQueue(t));
       if(add.length){ queue.push(...add); idx=queue.length-add.length; }
-      else { endedAtQueueEnd=true; userPlayIntent=false; audio.pause(); toast('ラジオの続きが見つかりませんでした'); renderNow(); saveState(); return; }
-    }else if(!manual && $('optAutoplayRelated').checked && relatedTracks.length){
+      else { endedAtQueueEnd=true; userPlayIntent=false; radioOn=false; renderRadioState();
+        audio.pause(); toast('ラジオの続きが見つかりませんでした'); renderNow(); saveState(); return; }
+    }else if($('optAutoplayRelated').checked && relatedTracks.length
+             &&current()&&relatedForUid===current().uid){
       queue.push(cloneForQueue(relatedTracks[0]));
       idx=queue.length-1;
     }else{
@@ -2056,26 +2242,30 @@ async function nextTrack(manual){
       audio.pause(); toast('キューの最後の曲です'); renderNow(); saveState(); return;
     }
   }
-  fadeOutIn(()=>playAt(idx,{manual:!!manual,auto:!manual}));
+  const targetUid=queue[idx]?queue[idx].uid:null;
+  fadeOutIn(()=>playAt(idx,{manual:!!manual,auto:!manual}),targetUid);
 }
 async function previousTrack(){
-  if(audio.currentTime>3){ audio.currentTime=0; silenceSince=0; return; }
+  if(!queue.length){ toast('キューに曲がありません'); return; }
+  if(audio.currentTime>3){ audio.currentTime=0; silenceSince=0; endedAtQueueEnd=false; renderProgress(); return; }
   // 再生履歴スタックから前の曲へ（シャッフルでも実際に聴いた順に戻る）
   while(playHistory.length){
     const uidPrev=playHistory.pop();
     const idx=queue.findIndex(t=>t.uid===uidPrev);
     if(idx>=0 && idx!==currentIndex){
-      fadeOutIn(()=>playAt(idx,{manual:true,fromHistory:true}));
+      fadeOutIn(()=>playAt(idx,{manual:true,fromHistory:true}),uidPrev);
       return;
     }
   }
-  if(currentIndex>0) fadeOutIn(()=>playAt(currentIndex-1,{manual:true}));
-  else audio.currentTime=0;
+  if(currentIndex>0) fadeOutIn(()=>playAt(currentIndex-1,{manual:true}),
+    queue[currentIndex-1].uid);
+  else { audio.currentTime=0; endedAtQueueEnd=false; renderProgress(); }
 }
-function fadeOutIn(fn){
+function fadeOutIn(fn,targetUid){
   const token=++fadeToken;
   ensureAudioGraph();
-  if(!effectiveFadeSec()||audio.paused||!gainNode){ fadeInToken=0; fn(); return; }
+  if(!effectiveFadeSec()||audio.paused||!gainNode){
+    fadeInToken=0; fadeInUid=null; fn(); return; }
   const startVol=gainNode.gain.value, t0=performance.now();
   (function step(){
     if(token!==fadeToken) return; // 連打・一時停止で古いフェードを無効化
@@ -2083,7 +2273,7 @@ function fadeOutIn(fn){
     const p=(performance.now()-t0)/(effectiveFadeSec()*500);
     if(p>=1){
       gainNode.gain.value=0;
-      fadeInToken=playRequest+1; // 次のplayAtの世代にフェードインを紐付け
+      fadeInUid=targetUid||'__next__'; fadeInAt=Date.now(); // 対象曲のuidに紐付け
       fn();
       return;
     }
@@ -2099,7 +2289,7 @@ audio.addEventListener('ended',()=>{
     return;
   }
   lastCountedUid=null; silenceSince=0; lastPosForStats=null;
-  if(effectiveFadeSec()) fadeInToken=playRequest+1;
+  if(effectiveFadeSec()){ fadeInUid='__next__'; fadeInAt=Date.now(); }
   nextTrack(false);
 });
 let silenceSince=0;
@@ -2127,7 +2317,7 @@ audio.addEventListener('timeupdate',()=>{
     if(remain>fs) endFadeUid=null;
   }
   const t=audio.currentTime;
-  if(!audio.paused&&lastPosForStats!==null){
+  if(!audio.paused&&lastPosForStats!==null&&$('optHistory').checked){
     const delta=t-lastPosForStats;
     if(delta>0&&delta<3){
       totalSeconds+=delta;
@@ -2174,8 +2364,9 @@ audio.addEventListener('error',()=>{
   if(Date.now()<suppressErrorUntil) return;
   const t=current(); if(!t) return;
   const key=t.uid+':'+audio.src;
-  if(key===lastErrorKey) return; // 同じエラーの二重処理防止
-  lastErrorKey=key;
+  // 同じエラーの二重処理は短時間だけ抑える（後日の再発は処理する）
+  if(key===lastErrorKey&&Date.now()-lastErrorAt<3000) return;
+  lastErrorKey=key; lastErrorAt=Date.now();
   // ストリーム失敗時はダウンロード完了を待ってキャッシュ再生へ
   if(!t.file&&t.video_id&&audio.src.includes('/api/stream')&&!t._streamRetried){
     t._streamRetried=true; setStatus('取得中… '+t.title);
@@ -2183,7 +2374,8 @@ audio.addEventListener('error',()=>{
       const cur=current(); if(!cur||cur.uid!==t.uid) return;
       const idx=queue.findIndex(x=>x.uid===t.uid);
       if(idx>=0&&prepared.file) queue[idx]=Object.assign({},prepared,{uid:t.uid});
-      setStatus(''); playAt(currentIndex,{manual:true});
+      syncTrackFile(Object.assign({},prepared,{uid:t.uid}));
+      setStatus(''); setErr(''); playAt(currentIndex,{manual:true});
     }).catch(()=>{ setStatus(''); setErr('再生できませんでした: '+t.title,'error'); });
     return;
   }
@@ -2200,13 +2392,19 @@ audio.addEventListener('error',()=>{
   }
   userPlayIntent=false; renderNow();
 });
-audio.addEventListener('seeked',()=>{ silenceSince=0; lastPosForStats=audio.currentTime; renderProgress(); });
-audio.addEventListener('play',()=>{ renderNow(); drawVisualizer(); });
+audio.addEventListener('seeked',()=>{
+  silenceSince=0; lastPosForStats=audio.currentTime;
+  if(!audio.duration||audio.currentTime<audio.duration-0.5) endedAtQueueEnd=false;
+  lastErrorKey=''; lastErrorAt=0;
+  renderProgress();
+});
+audio.addEventListener('play',()=>{ endedAtQueueEnd=false; renderNow(); drawVisualizer(); });
 audio.addEventListener('pause',()=>{ silenceSince=0; renderNow(); });
 
 /* ===== 操作 ===== */
 function setRepeat(m){ repeatMode=m; renderSegs(); saveState(); }
 function toggleShuffle(){
+  shuffleOverride=null;
   shuffleOn=!shuffleOn;
   if(shuffleOn) rebuildShuffleOrder(); else { shuffleOrder=[]; shufflePos=-1; }
   renderSegs(); saveState(); toast(shuffleOn?'シャッフルON':'シャッフルOFF');
@@ -2221,9 +2419,10 @@ function applySpeed(){
   if('webkitPreservesPitch' in audio) audio.webkitPreservesPitch=audio.preservesPitch;
 }
 function setEq(m){ eqMode=m; ensureAudioGraph(); applyEq(); applySpeed(); renderSegs(); saveState(); }
-function setVolume(v){ volume=+v; muted=false; ensureAudioGraph(); applyVolume(); saveState(); }
+function setVolume(v){ volume=+v; muted=false; ensureAudioGraph(); applyVolume();
+  syncAllRangeFills(); saveState(); }
 function toggleMute(){ muted=!muted; applyVolume(); saveState(); }
-function setPan(v){ if(panNode) panNode.pan.value=v/100; saveState(); }
+function setPan(v){ if(panNode) panNode.pan.value=v/100; syncAllRangeFills(); saveState(); }
 function effectiveFadeSec(){
   if(!fadeSec) return 0;
   if(fadeSec>0) return fadeSec;
@@ -2234,23 +2433,51 @@ function effectiveFadeSec(){
 }
 function setFade(v){ fadeSec=v; ensureAudioGraph(); renderSegs(); saveState();
   toast(v===0?'クロスフェードをオフにしました':v<0?'自動クロスフェードをオンにしました':'クロスフェード '+v+'秒'); }
+function updateSleepLabel(){
+  const el=$('sleepLabel'); if(!el) return;
+  if(!sleepAt){ el.textContent=''; return; }
+  const remain=Math.max(0,sleepAt-Date.now());
+  const sec=Math.ceil(remain/1000);
+  el.textContent='あと '+Math.floor(sec/60)+'分'+String(sec%60).padStart(2,'0')+'秒で停止します';
+}
 function setSleep(min){
   sleepMin=min; sleepAt=min?Date.now()+min*60000:0;
   clearTimeout(sleepTimerId); sleepTimerId=null;
+  clearInterval(sleepTickId); sleepTickId=null;
   if(min){
+    sleepTickId=setInterval(updateSleepLabel,1000);
     sleepTimerId=setTimeout(()=>{
       sleepAt=0; sleepMin=0; sleepTimerId=null;
-      $('sleepLabel').textContent=''; renderSegs();
+      clearInterval(sleepTickId); sleepTickId=null;
+      updateSleepLabel(); renderSegs();
+      userPlayIntent=false;
       if(!audio.paused){ audio.pause(); toast('スリープタイマーで停止しました'); }
       else toast('スリープタイマーが終了しました');
       renderNow(); saveState();
     },min*60000);
   }
-  $('sleepLabel').textContent=min?min+'分後に停止します':'';
+  updateSleepLabel();
   renderSegs();
+  toast(min?min+'分後に停止します':'スリープタイマーをオフにしました');
 }
-function seekBy(d){ if(audio.duration) audio.currentTime=Math.max(0,Math.min(audio.duration,audio.currentTime+d)); }
+function renderRadioState(){
+  document.querySelectorAll('[data-call="startRadio"]').forEach(b=>{
+    b.classList.toggle('radio-on',radioOn);
+    b.classList.toggle('on',radioOn);
+    b.setAttribute('aria-pressed',radioOn?'true':'false');
+    if(b.textContent.includes('ラジオ開始')||b.textContent.includes('ラジオON'))
+      b.textContent=radioOn?'ラジオON（終了）':'ラジオ開始';
+    else if(b.textContent.trim()==='ラジオ'||b.textContent.trim()==='ラジオON')
+      b.textContent=radioOn?'ラジオON':'ラジオ';
+  });
+}
+function seekBy(d){
+  if(!current()){ toast('曲を選択してください'); return; }
+  if(audio.duration){ audio.currentTime=Math.max(0,Math.min(audio.duration,audio.currentTime+d));
+    endedAtQueueEnd=false; renderProgress(); }
+}
 function cycleAB(){
+  if(!current()){ toast('曲を選択してください'); return; }
   if(abA===null){ abA=audio.currentTime; toast('A地点: '+fmt(abA)); }
   else if(abB===null){ abB=audio.duration?Math.min(audio.currentTime,audio.duration-0.25):audio.currentTime; if(abB<=abA){abB=null;toast('BはAより後の位置に設定してください');} else toast('A-Bリピート: '+fmt(abA)+'〜'+fmt(abB)); }
   else { abA=abB=null; toast('A-Bリピート解除'); }
@@ -2266,6 +2493,7 @@ function seekFromEvent(e){
   if(!audio.duration||!isFinite(audio.duration)) return;
   const r=$('seekBar').getBoundingClientRect();
   audio.currentTime=audio.duration*Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+  endedAtQueueEnd=false;
   lastPosForStats=audio.currentTime; renderProgress();
 }
 $('seekBar').addEventListener('pointerdown',e=>{
@@ -2280,13 +2508,27 @@ $('seekBar').addEventListener('keydown',e=>{
   if(!audio.duration) return;
   if(e.key==='ArrowRight'||e.key==='ArrowUp'){ e.preventDefault(); e.stopPropagation(); seekBy(10); }
   else if(e.key==='ArrowLeft'||e.key==='ArrowDown'){ e.preventDefault(); e.stopPropagation(); seekBy(-10); }
-  else if(e.key==='Home'){ e.preventDefault(); audio.currentTime=0; }
+  else if(e.key==='Home'){ e.preventDefault(); audio.currentTime=0; endedAtQueueEnd=false; }
   else if(e.key==='End'){ e.preventDefault(); audio.currentTime=Math.max(0,audio.duration-1); }
   else if(e.key==='PageUp'){ e.preventDefault(); seekBy(30); }
   else if(e.key==='PageDown'){ e.preventDefault(); seekBy(-30); }
   renderProgress();
 });
+/* 現在曲が消えた/変わったときに、表示・歌詞・関連などの付随状態を揃える */
+function clearCurrentDerivedState(){
+  lyrics={lines:[],plain:'',status:''};
+  relatedTracks=[]; relatedForUid=null; captionTracks=[];
+  sponsorSegs=[]; sponsorUid=null; sponsorFetchedUid=null;
+  abA=abB=null; updateAB();
+  silenceSince=0; silenceToastUid=null; endedAtQueueEnd=false;
+  lastCountedUid=null; lastErrorKey=''; lastErrorAt=0; pendingRestore=null;
+  if('mediaSession' in navigator){
+    try{ if(!current()) navigator.mediaSession.metadata=null; }catch(e){}
+  }
+  renderLyrics(); renderLyricsSourceOptions();
+}
 function shuffleQueue(){
+  if(queue.length<2){ toast('シャッフルする曲が足りません'); return; }
   const cur=current();
   for(let i=queue.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [queue[i],queue[j]]=[queue[j],queue[i]]; }
   currentIndex=cur?queue.findIndex(t=>t.uid===cur.uid):-1;
@@ -2294,35 +2536,44 @@ function shuffleQueue(){
   renderQueue(); saveState();
 }
 function clearQueue(){
+  if(!queue.length){ toast('キューは空です'); return; }
   const cur=current();
   if(cur&&!audio.paused&&!audio.ended){
     queue=[cur]; currentIndex=0;
     toast('再生中の曲以外を削除しました');
   }else{
-    queue=[]; currentIndex=-1; endedAtQueueEnd=false;
+    queue=[]; currentIndex=-1;
+    userPlayIntent=false;
     audio.pause(); audio.removeAttribute('src'); audio.load();
+    clearCurrentDerivedState();
     toast('キューを空にしました');
   }
   if(shuffleOn) syncShuffleOrder();
-  if(!current()){ lyrics={lines:[],plain:'',status:''}; renderLyrics(); }
   renderAll(); saveState();
 }
 function removeQueue(i){
-  if(!queue[i]) return;
+  if(!queue[i]){ toast('曲が見つかりませんでした'); return; }
   if(i===currentIndex&&!audio.paused&&!audio.ended){
     toast('再生中の曲は削除できません。一時停止してからお試しください'); return;
   }
   const wasCurrent=i===currentIndex;
+  const removedUid=queue[i].uid;
   queue.splice(i,1);
+  playHistory=playHistory.filter(u=>u!==removedUid);
   if(i<currentIndex) currentIndex--;
   else if(wasCurrent){
     currentIndex=queue.length?Math.min(i,queue.length-1):-1;
+    userPlayIntent=false;
     audio.pause(); audio.removeAttribute('src'); audio.load();
-    endedAtQueueEnd=false;
+    clearCurrentDerivedState();
   }
   if(shuffleOn) syncShuffleOrder();
-  if(wasCurrent){ lyrics={lines:[],plain:'',status:''}; renderLyrics(); }
   renderAll(); saveState();
+  // 次に選択された曲の歌詞・関連は、その曲のものとして取り直す
+  if(wasCurrent&&current()){
+    loadLyrics();
+    if(libraryTab==='related'||$('optAutoplayRelated').checked||radioOn) loadRelated(true);
+  }
 }
 function moveQueue(i,delta){
   const j=i+delta;
@@ -2356,7 +2607,7 @@ async function copyText(text,msg){
     toast(ok?(msg||'コピーしました'):'コピーできませんでした',ok?undefined:'error');
   }
 }
-function copyTitle(){ const t=current(); if(t) copyText(t.title); }
+function copyTitle(){ const t=current(); if(t) copyText(t.title); else toast('曲を選択してください'); }
 function copyShareLink(){
   const t=current();
   if(!t||!t.video_id){ toast('共有できるYouTubeの曲を選択してください'); return; }
@@ -2366,6 +2617,7 @@ function copyShareLink(){
 }
 function openYouTube(){
   const t=current();
+  if(!t||!t.video_id){ toast('YouTubeの曲を選択してください'); return; }
   if(t&&t.video_id)
     window.open('https://www.youtube.com/watch?v='+encodeURIComponent(t.video_id),
       '_blank','noopener,noreferrer');
@@ -2393,10 +2645,11 @@ function jumpTo(id){
 let lyricsRequest=0;
 function lyricsCacheKey(t){ return trackKey(t)+'|'+lyricsSource; }
 function fetchLyricsData(t){
-  const k=lyricsCacheKey(t), hit=lyricsCache.get(k);
+  const source=lyricsSource;
+  const k=trackKey(t)+'|'+source, hit=lyricsCache.get(k);
   if(hit) return Promise.resolve(hit);
   return dedupe('lyrics:'+k,async()=>{
-    const d=await api('/api/lyrics',{track:t,source:lyricsSource});
+    const d=await api('/api/lyrics',{track:t,source});
     lyricsCache.set(k,d.lyrics,
       d.lyrics.status==='ok'?30*60*1000:10*60*1000);
     return d.lyrics;
@@ -2404,12 +2657,16 @@ function fetchLyricsData(t){
 }
 function prefetchLyrics(t){ if(t&&!saveDataMode()&&$('optLyrics').checked&&$('optPrefetch').checked) fetchLyricsData(t).catch(()=>{}); }
 async function loadLyrics(){
-  const t=current(); if(!t) return;
+  const t=current();
+  if(!t){
+    lyrics={lines:[],plain:'',status:''}; captionTracks=[];
+    renderLyrics(); renderLyricsSourceOptions(); return;
+  }
   resetLyricsScrollIfTrackChanged();
   const req=++lyricsRequest;
   captionTracks=[]; renderLyricsSourceOptions();
-  if(lyricsSource.startsWith('captions')) loadCaptionTracks();
   if(!$('optLyrics').checked){
+    // 歌詞オフ時は字幕トラックも取りに行かない
     lyrics={lines:[],plain:'',status:'off',provider:''};
     renderLyrics(); return;
   }
@@ -2426,25 +2683,30 @@ async function loadLyrics(){
       lyricsSource='captions-auto'; saveState();
       result=await fetchLyricsData(t);
       if(req!==lyricsRequest||!current()||current().uid!==t.uid) return;
-      captionTracks=Array.isArray(result.captions)?result.captions:[];
+      captionTracks=Array.isArray(result.captions)?result.captions.filter(c=>c&&typeof c.id==='string'&&typeof c.name==='string'):[];
     }
     if(result&&Array.isArray(result.lines))
       result.lines=result.lines.filter(l=>l&&isFinite(l.time))
         .sort((a,b)=>a.time-b.time);
     lyrics=result;
+    // 字幕トラック一覧は歌詞結果に含まれていれば再取得しない
+    if(lyricsSource.startsWith('captions')&&!captionTracks.length)
+      loadCaptionTracks();
   }catch(e){
-    if(req!==lyricsRequest) return;
+    if(req!==lyricsRequest||!current()||current().uid!==t.uid) return;
     lyrics={lines:[],plain:'',status:'notfound'};
+    if(lyricsSource.startsWith('captions')) loadCaptionTracks();
   }
   renderLyrics(); renderLyricsSourceOptions();
 }
 function setLyricsSource(v){
+  if(!v){ toast('字幕トラックがまだ取得できていません'); renderLyricsSourceOptions(); return; }
   lyricsSource=v; saveState();
   const t=current();
   if(t) lyricsCache.delete(lyricsCacheKey(t));
-  lyrics={lines:[],plain:'',status:'loading',provider:''};
+  lyrics={lines:[],plain:'',status:$('optLyrics').checked?'loading':'off',provider:''};
   renderLyrics(); renderLyricsSourceOptions();
-  if(v==='captions-auto'||v.startsWith('captions:')) loadCaptionTracks();
+  if(!t){ toast('曲を選択してください'); return; }
   loadLyrics(); prefetchNext();
 }
 function lyricsOffsetBy(d){
@@ -2488,33 +2750,76 @@ function renderCaptionTrackOptions(){
     '<option value="captions:'+esc(c.id)+'">'+esc(c.name)+'</option>').join('');
   if(lyricsSource.startsWith('captions:')) box.value=lyricsSource;
 }
+let captionRequest=0; const captionInflight=new Map();
 async function loadCaptionTracks(){
-  const t=current(); if(!t||!t.video_id){ captionTracks=[]; renderCaptionTrackOptions(); return; }
+  const t=current();
+  if(!t||!t.video_id){ captionTracks=[]; renderCaptionTrackOptions(); return; }
+  if(!$('optLyrics').checked) return;
+  const uidAt=t.uid, videoId=t.video_id, req=++captionRequest;
+  const key=uidAt+'|'+videoId;
   try{
-    const d=await api('/api/captions',{track:t});
-    captionTracks=Array.isArray(d.captions)?d.captions:[];
-  }catch(e){ captionTracks=[]; }
+    let pr=captionInflight.get(key);
+    if(!pr){
+      pr=api('/api/captions',{track:t}).finally(()=>captionInflight.delete(key));
+      captionInflight.set(key,pr);
+    }
+    const d=await pr;
+    if(req!==captionRequest||!current()||current().uid!==uidAt
+       ||current().video_id!==videoId) return;
+    if(!$('optLyrics').checked||!lyricsSource.startsWith('captions')) return;
+    captionTracks=Array.isArray(d.captions)
+      ?d.captions.filter(c=>c&&typeof c.id==='string'&&typeof c.name==='string'):[];
+  }catch(e){
+    if(req!==captionRequest||!current()||current().uid!==uidAt) return;
+    captionTracks=[];
+  }
   renderCaptionTrackOptions();
-  if(!captionTracks.length&&lyricsSource.startsWith('captions')){
+  if(!captionTracks.length&&lyricsSource.startsWith('captions')
+     &&$('optLyrics').checked&&current()&&current().uid===uidAt
+     &&!(lyrics.lines&&lyrics.lines.length)&&!lyrics.plain){
     lyrics={lines:[],plain:'',status:'notfound',provider:''}; renderLyrics();
   }
 }
 const translationCache=new Map();
-let translationRequest=0;
+const TRANSLATION_CACHE_MAX=2000;
+let translationRequest=0, translationInflightKey='';
+const translationTried=new Set();
+function setTranslation(key,value){
+  translationTried.add(key);
+  while(translationTried.size>10000)
+    translationTried.delete(translationTried.keys().next().value);
+  translationCache.delete(key);
+  translationCache.set(key,value||'');
+  while(translationCache.size>TRANSLATION_CACHE_MAX)
+    translationCache.delete(translationCache.keys().next().value);
+}
 async function ensureTranslations(){
   if(!$('optTranslate').checked) return;
   const lines=(lyrics.lines&&lyrics.lines.length)?lyrics.lines.map(l=>l.text)
     :(lyrics.plain?lyrics.plain.split('\n'):[ ]);
   const lang=$('translateLang').value;
-  const missing=[...new Set(lines.filter(t=>t&&t.trim()&&!translationCache.has(lang+'|'+t)))];
-  if(!missing.length) return;
+  // 失敗行も '' としてキャッシュ済み扱いにし、無限再取得を止める
+  const missingAll=[...new Set(lines.filter(x=>x&&x.trim()
+    &&!translationCache.has(lang+'|'+x)
+    &&!translationTried.has(lang+'|'+x)))];
+  if(!missingAll.length) return;
+  const missing=missingAll.slice(0,300);
+  const inflightKey=lang+'|'+missing.join('\u0001');
+  if(translationInflightKey===inflightKey) return;
+  translationInflightKey=inflightKey;
   const req=++translationRequest;
   try{
     const d=await api('/api/translate',{texts:missing,target:lang});
-    if(req!==translationRequest) return;
-    (d.translations||[]).forEach((tr,i)=>{ if(tr) translationCache.set(lang+'|'+missing[i],tr); });
-    renderLyrics();
-  }catch(e){ /* 翻訳失敗時は原文のみ */ }
+    const translations=Array.isArray(d.translations)?d.translations:[];
+    missing.forEach((src,i)=>setTranslation(lang+'|'+src,
+      typeof translations[i]==='string'?translations[i]:''));
+  }catch(e){
+    // 一部/全部失敗でも試行済みとして記録し、再描画ループにしない
+    missing.forEach(src=>setTranslation(lang+'|'+src,''));
+  }finally{
+    if(translationInflightKey===inflightKey) translationInflightKey='';
+  }
+  if(req===translationRequest&&$('optTranslate').checked) renderLyrics();
 }
 function translatedLine(text){
   if(!$('optTranslate').checked) return '';
@@ -2572,12 +2877,17 @@ function restoreLyricsScroll(){
   for(const which of ['main','full']){
     const box=lyricsBox(which), st=lyricsScrollState[which];
     if(!box||box.clientHeight===0||st.key!==lyricsStateKey()) continue;
-    if(Math.abs(box.scrollTop-st.top)>1){
-      lyricsProgramScroll=true;
-      box.scrollTop=st.top;
-      requestAnimationFrame(()=>{ lyricsProgramScroll=false; });
+    if(st.manual){
+      if(Math.abs(box.scrollTop-st.top)>1){
+        lyricsProgramScroll=true;
+        box.scrollTop=st.top;
+        requestAnimationFrame(()=>{ lyricsProgramScroll=false; });
+      }
+      st.manualAt=Date.now(); // 戻った直後に追従で飛ばない
+    }else if(activeLyricIndex>=0){
+      const els=which==='full'?fullLineEls:lyricLineEls;
+      if(els[activeLyricIndex]) scrollBoxToLine(box,els[activeLyricIndex]);
     }
-    if(st.manual) st.manualAt=Date.now(); // 戻った直後に追従で飛ばない
   }
 }
 function lyricsFollowAllowed(which){
@@ -2608,13 +2918,31 @@ function renderLyrics(){
   }
   $('lyricsFullTitle').textContent=current()?current().title:'';
   activeLyricIndex=-2;
-  updateLyricsHighlight(true);
-  restoreLyricsScroll();
+  // まずスクロールなしで現在行だけ付け替える。
+  // 手動スクロール中は元の位置へ戻し、そうでなければ現在行へ寄せる
+  // （先に現在行へ飛ばしてから古い位置へ戻す巻き戻しをしない）
+  updateLyricsHighlight(true,true);
+  const active=activeLyricIndex;
+  for(const which of ['main','full']){
+    const box=lyricsBox(which), st=lyricsScrollState[which];
+    if(!box||box.clientHeight===0) continue;
+    if(which==='full'&&!$('lyricsFull').classList.contains('open')) continue;
+    const els=which==='full'?fullLineEls:lyricLineEls;
+    if(st.manual&&st.key===lyricsStateKey()){
+      lyricsProgramScroll=true;
+      box.scrollTop=st.top;
+      requestAnimationFrame(()=>{ lyricsProgramScroll=false; });
+    }else if(active>=0&&els[active]&&lyricsFollowAllowed(which)){
+      scrollBoxToLine(box,els[active]);
+    }
+  }
   ensureTranslations();
 }
 function seekLyrics(i){
-  const l=lyrics.lines[i]; if(!l) return;
+  const l=lyrics.lines&&lyrics.lines[i];
+  if(!l){ toast('この行へは移動できません'); return; }
   audio.currentTime=Math.max(0,l.time-lyricsOffset);
+  endedAtQueueEnd=false;
   updateLyricsHighlight(true);
 }
 let lyricsProgramScroll=false;
@@ -2633,7 +2961,7 @@ function scrollBoxToLine(box,el){
   box.scrollTop=Math.max(0,top);
   requestAnimationFrame(()=>{ lyricsProgramScroll=false; });
 }
-function updateLyricsHighlight(force){
+function updateLyricsHighlight(force,noScroll){
   if(!lyrics.lines||!lyrics.lines.length) return;
   const pos=audio.currentTime+lyricsOffset, lines=lyrics.lines;
   let lo=0, hi=lines.length-1, active=-1;
@@ -2647,7 +2975,7 @@ function updateLyricsHighlight(force){
     if(prev>=0&&els[prev]) els[prev].classList.remove('active');
     if(active>=0&&els[active]) els[active].classList.add('active');
   }
-  if(active>=0&&(force||!audio.paused)){
+  if(active>=0&&!noScroll&&(force||!audio.paused)){
     if(lyricsFollowAllowed('main'))
       scrollBoxToLine($('lyrics'),lyricLineEls[active]);
     const full=$('lyricsFull');
@@ -2676,7 +3004,9 @@ audio.addEventListener('ratechange',()=>{
   startLyricsSync();
 });
 audio.addEventListener('loadedmetadata',()=>updateLyricsHighlight(true));
-function openLyricsFull(){ captureLyricsScroll(); $('lyricsFull').classList.add('open'); renderLyrics(); requestAnimationFrame(()=>restoreLyricsScroll()); }
+function openLyricsFull(){
+  if(!current()){ toast('曲を選択してください'); return; }
+  captureLyricsScroll(); $('lyricsFull').classList.add('open'); renderLyrics(); requestAnimationFrame(()=>restoreLyricsScroll()); }
 function closeLyricsFull(){ captureLyricsScroll(); $('lyricsFull').classList.remove('open'); requestAnimationFrame(()=>restoreLyricsScroll()); }
 
 /* ===== 描画 ===== */
@@ -2686,7 +3016,7 @@ function renderSegs(){
   document.querySelectorAll('#fadeSeg button').forEach(b=>b.classList.toggle('on',+b.dataset.fade===fadeSec));
   document.querySelectorAll('#sleepSeg button').forEach(b=>b.classList.toggle('on',+b.dataset.sleep===sleepMin));
   $('shuffleBtn').classList.toggle('on',shuffleOn);
-  applyEq(); syncAria();
+  applyEq(); syncAria(); renderRadioState(); updateSleepLabel(); syncAllRangeFills();
 }
 function renderProgress(){
   const d=audio.duration||(current()?current().duration:0)||0;
@@ -2737,13 +3067,17 @@ function renderNow(){
   const pinBtn=$('pinBtn');
   if(pinBtn){
     const pinned=t&&pinnedKeys.includes(trackKey(t));
-    pinBtn.textContent=pinned?'保存済み':'ダウンロード保存';
+    pinBtn.textContent=pinned?(t.file?'保存済み':'保存指定済み（再取得で保存）'):'ダウンロード保存';
     pinBtn.classList.toggle('pinned',!!pinned);
     pinBtn.setAttribute('aria-pressed',pinned?'true':'false');
   }
   $('sidePlayIcon').innerHTML=$('playPauseIcon').innerHTML;
+  renderRadioState();
   if('mediaSession' in navigator){
     try{ navigator.mediaSession.playbackState=!t?'none':audio.paused?'paused':'playing'; }catch(e){}
+  }
+  if('mediaSession' in navigator&&!t){
+    try{ navigator.mediaSession.metadata=null; }catch(e){}
   }
   if('mediaSession' in navigator&&t){
     try{
@@ -2759,6 +3093,7 @@ function renderNow(){
         if(d.seekTime==null) return;
         if(d.fastSeek&&audio.fastSeek) audio.fastSeek(d.seekTime);
         else audio.currentTime=d.seekTime;
+        endedAtQueueEnd=false;
         silenceSince=0; renderProgress();
       });
       navigator.mediaSession.setActionHandler('stop',stopTrack);
@@ -2775,7 +3110,7 @@ function trackButtons(t,ctx){
     +' title="'+(fav?'お気に入りから外す':'お気に入りに追加')+'">★</button>'
     +'<button class="mini '+(pinned?'pinned':'')+'" data-action="pin" data-ctx="'+esc(ctx)+'" data-key="'+key+'"'
     +' aria-pressed="'+pinned+'" title="ダウンロードして保存">'
-    +(pinned?'保存済':'DL')+'</button>'
+    +(pinned?(t.file?'保存済':'保存指定'):'DL')+'</button>'
     +'<button class="mini" data-action="pl" data-ctx="'+esc(ctx)+'" data-key="'+key+'"'
     +' title="プレイリストに追加" aria-label="'+esc(t.title)+'をプレイリストに追加">PL＋</button>'
     +((ctx==='history'||ctx==='homeRecent')
@@ -2785,15 +3120,20 @@ function trackButtons(t,ctx){
 }
 function findListed(ctx,key){
   const lists={search:searchResultTracks,favorites, history:historyList,
-    ranking:rankingTracks(), related:relatedTracks,
+    ranking:rankingTracks(), related:(current()&&relatedForUid===current().uid)?relatedTracks:[],
     playlist:playlistViewTracks(),
     homeRecent:historyList.slice(0,8), homeRanking:rankingTracks().slice(0,8),
     homeRecommend:recommendTracks()};
   return (lists[ctx]||[]).find(t=>(t.uid||trackKey(t))===key);
 }
-function playListed(ctx,key){ const t=findListed(ctx,key); if(t) playTrackNow(t); }
-function addListed(ctx,key,mode){ const t=findListed(ctx,key); if(t) addTrack(t,mode); }
-function favListed(ctx,key){ const t=findListed(ctx,key); if(t) toggleFav(t); }
+function listedOrToast(ctx,key){
+  const t=findListed(ctx,key);
+  if(!t) toast('曲が見つかりませんでした。一覧を更新してみてください','error');
+  return t;
+}
+function playListed(ctx,key){ const t=listedOrToast(ctx,key); if(t) playTrackNow(t); }
+function addListed(ctx,key,mode){ const t=listedOrToast(ctx,key); if(t) addTrack(t,mode); }
+function favListed(ctx,key){ const t=listedOrToast(ctx,key); if(t) toggleFav(t); }
 async function pinTrack(t){
   if(!t) return;
   const k=trackKey(t);
@@ -2806,8 +3146,11 @@ async function pinTrack(t){
     const prepared=await prepareTrack(t);
     const i=queue.findIndex(x=>x.uid===t.uid);
     if(i>=0) queue[i]=Object.assign({},queue[i],prepared,{uid:t.uid});
+    syncTrackFile(Object.assign({},prepared,{uid:t.uid}));
     if(!pinnedKeys.includes(k)) pinnedKeys.push(k);
-    toast('保存したよ（キャッシュにある間はオフラインでも聴けるよ）');
+    setErr('');
+    toast(prepared.file?'保存したよ（ファイルがある間はオフラインでも聴けるよ）'
+      :'保存指定したよ（取得できたらオフラインでも聴けるよ）');
   }catch(e){ toast('保存に失敗: '+e.message,'error'); }
   renderAll(); saveState();
 }
@@ -2832,7 +3175,8 @@ function renderTrackList(el,tracks,ctx){
     +'<img class="'+(th?'':'thumb-ph')+'" src="'+esc(th||window.PLACEHOLDER_THUMB)
     +'" alt="" width="64" height="36" loading="lazy" decoding="async" referrerpolicy="no-referrer">'
     +'<div class="meta"><span class="track-title">'+esc(t.title)+'</span>'
-    +(pinned?' <span class="pin-badge">保存済み</span>':'')
+    +(pinned&&t.file?' <span class="pin-badge">保存済み</span>':'')
+    +(pinned&&!t.file?' <span class="pin-badge">保存指定（未取得）</span>':'')
     +(t.file?' <span class="pin-badge">オフライン可</span>':'')
     +'<div class="sub">'
     +(t.artist?'<button class="artist-link" data-action="artist" data-artist="'+esc(t.artist)+'" title="このアーティストを検索">'+esc(t.artist)+'</button>':'')
@@ -2868,7 +3212,8 @@ function renderQueue(){
     +'<span class="num">'+(i+1)+'</span>'
     +'<span class="qtitle" tabindex="0" role="button" data-qaction="play" aria-label="'+esc(t.title)+'を再生">'
     +esc(t.title)
-    +(pinnedKeys.includes(trackKey(t))?' <span class="pin-badge">保存済み</span>':'')
+    +(pinnedKeys.includes(trackKey(t))&&t.file?' <span class="pin-badge">保存済み</span>':'')
+    +(pinnedKeys.includes(trackKey(t))&&!t.file?' <span class="pin-badge">保存指定（未取得）</span>':'')
     +(t.duration?' <span class="now-sub">'+fmt(t.duration)+'</span>':'')+'</span>'
     +'<button class="mini pl-icon-btn" data-qaction="up" aria-label="'+esc(t.title)+'を上へ"'+(i===0?' disabled':'')+'>↑</button>'
     +'<button class="mini pl-icon-btn" data-qaction="down" aria-label="'+esc(t.title)+'を下へ"'+(i===queue.length-1?' disabled':'')+'>↓</button>'
@@ -2933,12 +3278,14 @@ function toggleOffline(){
   offlineOnly=!offlineOnly;
   $('offlineBtn').setAttribute('aria-pressed',offlineOnly?'true':'false');
   $('offlineBtn').classList.toggle('on',offlineOnly);
-  $('homeSub').textContent=offlineOnly?'オフラインで聴ける曲のみ表示中':'最近聴いた曲とおすすめ';
+  $('homeSub').textContent=offlineOnly
+    ?'ダウンロード済みで、実際にファイルがある曲のみ表示中':'最近聴いた曲とおすすめ';
   renderAll(); saveState();
   toast(offlineOnly?'オフライン表示オン':'オフライン表示オフ');
 }
 function offlineFilter(tracks){
-  return offlineOnly?tracks.filter(t=>t.file||pinnedKeys.includes(trackKey(t))):tracks;
+  // 保存指定だけでは聴けない。実際にファイルがある曲だけを出す
+  return offlineOnly?tracks.filter(t=>!!t.file):tracks;
 }
 function renderMonthlyStats(){
   const box=$('monthlyStats'); if(!box) return;
@@ -2962,7 +3309,8 @@ function renderMonthlyStats(){
       :'<div class="now-sub">これから再生した分が月ごとに集計されるよ</div>');
 }
 function renderLibrary(){
-  const map={favorites,history:historyList,ranking:rankingTracks(),related:relatedTracks};
+  const related=(current()&&relatedForUid===current().uid)?relatedTracks:[];
+  const map={favorites,history:historyList,ranking:rankingTracks(),related};
   let items=offlineFilter(map[libraryTab]||[]);
   const filter=($('libraryFilter').value||'').trim().toLowerCase();
   if(filter) items=items.filter(t=>(t.title+' '+(t.artist||'')).toLowerCase().includes(filter));
@@ -2986,16 +3334,24 @@ async function fetchRelated(t){
   return normalizeTracks(items,true);
 }
 function loadRelated(force){
-  const t=current(); if(!t||!t.video_id) return Promise.resolve([]);
+  const t=current();
+  if(!t||!t.video_id){
+    relatedTracks=[]; relatedForUid=null;
+    if(libraryTab==='related') renderLibrary();
+    return Promise.resolve([]);
+  }
+  if(relatedForUid&&relatedForUid!==t.uid){
+    relatedTracks=[]; relatedForUid=null;
+  }
   if(!force&&libraryTab!=='related'&&!$('optAutoplayRelated').checked&&!radioOn)
-    return Promise.resolve(relatedTracks);
-  const key=t.video_id;
+    return Promise.resolve(relatedForUid===t.uid?relatedTracks:[]);
+  const key=t.video_id, uidAt=t.uid;
   const run=async()=>{
-    if(!current()||current().video_id!==key) return [];
+    if(!current()||current().uid!==uidAt||current().video_id!==key) return [];
     try{
       const items=await fetchRelated(t);
-      if(!current()||current().video_id!==key) return [];
-      relatedTracks=items;
+      if(!current()||current().uid!==uidAt||current().video_id!==key) return [];
+      relatedTracks=items; relatedForUid=uidAt;
       if(libraryTab==='related') renderLibrary();
       renderHome();
       return items;
@@ -3010,28 +3366,38 @@ function loadRelated(force){
   });
 }
 async function startRadio(){
-  if(radioOn){ radioOn=false; toast('ラジオを終了しました'); renderSegs(); return; }
+  if(radioOn){ radioOn=false; toast('ラジオを終了しました'); renderRadioState(); renderSegs(); return; }
   let seed=current()||historyList[0]||favorites[0]||queue[0];
   if(!seed){ toast('先に曲を再生してください'); return; }
-  radioOn=true;
+  radioOn=true; shuffleOverride=null; renderRadioState();
   toast('ラジオ開始: '+seed.title);
   if(!current()||current().uid!==seed.uid){
     queue.splice(currentIndex+1,0,cloneForQueue(seed));
     await playAt(currentIndex+1,{manual:true});
     seed=current()||seed;
+    if(!current()||current().uid!==seed.uid){
+      radioOn=false; renderRadioState();
+      toast('ラジオを開始できませんでした','error'); return;
+    }
   }
   const items=await loadRelated(true);
+  if(!radioOn) return; // 取得中に終了された
   const known=new Set(queue.map(trackKey));
   const add=items.filter(t=>!known.has(trackKey(t))).slice(0,10)
     .map(t=>cloneForQueue(t));
   if(add.length){
     queue.splice(currentIndex+1,0,...add);
     renderQueue(); saveState(); preloadNext();
+    setErr('');
     toast('ラジオで'+add.length+'曲を追加しました');
-  }else toast('関連曲が見つかりませんでした');
+  }else{
+    toast('関連曲が見つかりませんでした（ラジオはONのまま、曲末で再試行します）');
+  }
+  renderRadioState();
 }
 function recommendTracks(){
-  if(relatedTracks.length) return relatedTracks.slice(0,8);
+  if(relatedTracks.length&&current()&&relatedForUid===current().uid)
+    return relatedTracks.slice(0,8);
   const pool=[...rankingTracks(),...favorites];
   const seen=new Set(), out=[];
   for(const t of pool){
@@ -3042,6 +3408,8 @@ function recommendTracks(){
 }
 function renderHome(){
   if(!$('homeRecent')) return;
+  $('homeSub').textContent=offlineOnly
+    ?'ダウンロード済みで、実際にファイルがある曲のみ表示中':'最近聴いた曲とおすすめ';
   renderTrackList($('homeRecent'),offlineFilter(historyList.slice(0,8)),'homeRecent');
   renderTrackList($('homeRanking'),offlineFilter(rankingTracks().slice(0,8)),'homeRanking');
   renderTrackList($('homeRecommend'),offlineFilter(recommendTracks()),'homeRecommend');
@@ -3055,6 +3423,7 @@ function renderHome(){
 }
 function renderSearchHistory(){
   const box=$('searchHistory'); if(!box) return;
+  if(!$('optHistory').checked){ box.innerHTML=''; return; }
   box.innerHTML=searchHistory.length
     ?searchHistory.map(q=>'<button data-action="search-history" data-q="'+esc(q)+'">'+esc(q)+'</button>').join('')
       +'<button data-action="search-history-clear">履歴を消す</button>'
@@ -3085,7 +3454,7 @@ function normalizePlaylists(list){
   });
 }
 function uniquePlaylistName(base){
-  let name=(base||'プレイリスト').trim()||'プレイリスト', root=name, n=2;
+  let name=String(base||'プレイリスト').trim().slice(0,200)||'プレイリスト', root=name, n=2;
   while(playlists.some(p=>p.name===name)) name=root+' '+(n++);
   return name;
 }
@@ -3176,7 +3545,9 @@ function autoPlaylistIcon(name){
   return '';
 }
 function changePlaylistIcon(){
-  const p=smartView?null:selectedPlaylist(); if(!p) return;
+  const p=smartView?null:selectedPlaylist();
+  if(!p){ toast(smartView?'スマートプレイリストのアイコンは変更できません'
+    :'プレイリストを選択してください'); return; }
   const keys=Object.keys(PLAYLIST_ICONS);
   const list=keys.map((k,i)=>(i+1)+'. '+PLAYLIST_ICONS[k].label).join('\n');
   const ans=prompt('アイコンを選んでね（番号を入力、0で自動に戻す）\n'+list,'0');
@@ -3224,7 +3595,7 @@ function playlistCoverHtml(tracks,name,cls,smartKey,iconKey){
   return '<div class="'+cls+' pl-cover-fallback" aria-hidden="true">'+initial+'</div>';
 }
 function createPlaylist(nameArg){
-  const name=(nameArg||$('playlistName').value).trim();
+  const name=String(nameArg||$('playlistName').value||'').trim().slice(0,200);
   if(!name){ toast('名前を入力してください'); return false; }
   if(playlists.some(p=>p.name===name)){ toast('同じ名前のプレイリストがあります','error'); return false; }
   playlists.push({id:uid(),name,tracks:[],icon:autoPlaylistIcon(name),iconManual:false}); $('playlistName').value='';
@@ -3234,16 +3605,18 @@ function createPlaylist(nameArg){
 }
 function newPlaylistPrompt(){
   const name=prompt('新しいプレイリストの名前','プレイリスト '+(playlists.length+1));
-  if(!name||!name.trim()) return;
+  if(name===null) return;
+  if(!name.trim()){ toast('名前を入力してください'); return; }
   if(createPlaylist(name)) showView('playlists');
 }
 function saveQueueAsPlaylist(){
   if(!queue.length){ toast('キューに曲がありません'); return; }
   const typed=$('playlistName')?$('playlistName').value.trim():'';
-  const name=typed||prompt('プレイリスト名','プレイリスト '+(playlists.length+1));
-  if(!name) return;
+  const rawName=typed||prompt('プレイリスト名','プレイリスト '+(playlists.length+1));
+  const name=rawName?String(rawName).trim().slice(0,200):'';
+  if(!name){ if(rawName!==null) toast('名前を入力してください'); return; }
   if(playlists.some(p=>p.name===name)){ toast('同じ名前のプレイリストがあります','error'); return; }
-  playlists.push({id:uid(),name,
+  playlists.push({id:uid(),name,icon:autoPlaylistIcon(name),iconManual:false,
     tracks:queue.map(t=>cloneForQueue(t))});
   if(typed) $('playlistName').value='';
   smartView=null; renderPlaylists(name); saveState();
@@ -3253,15 +3626,23 @@ function duplicatePlaylist(){
   const v=playlistView(); if(!v){ toast('プレイリストを選択してください'); return; }
   const name=uniquePlaylistName(v.name+' のコピー');
   playlists.push({id:uid(),name,
+    icon:v.playlist?v.playlist.icon:autoPlaylistIcon(name),
+    iconManual:v.playlist?!!v.playlist.iconManual:false,
     tracks:v.tracks.map(t=>cloneForQueue(t))});
   smartView=null; renderPlaylists(name); saveState(); toast('複製しました: '+name);
 }
 function renamePlaylist(){
-  const p=smartView?null:selectedPlaylist(); if(!p) return;
-  const name=prompt('新しい名前',p.name); if(!name||name===p.name) return;
+  const p=smartView?null:selectedPlaylist();
+  if(!p){ toast(smartView?'スマートプレイリストの名前は変更できません'
+    :'プレイリストを選択してください'); return; }
+  const raw=prompt('新しい名前',p.name);
+  if(raw===null) return;
+  const name=String(raw).trim().slice(0,200);
+  if(!name){ toast('名前を入力してください'); return; }
+  if(name===p.name) return;
   if(playlists.some(x=>x.name===name)){ toast('同じ名前のプレイリストがあります','error'); return; }
   p.name=name; if(!p.iconManual) p.icon=autoPlaylistIcon(name);
-  renderPlaylists(name); saveState();
+  renderPlaylists(name); saveState(); toast('名前を変更しました: '+name);
 }
 function deletePlaylist(){
   if(smartView){ toast('スマートプレイリストは削除できません。通常のプレイリストを選択してください'); return; }
@@ -3277,12 +3658,20 @@ function deletePlaylist(){
   toast('削除しました: '+p.name);
 }
 function selectPlaylist(name){
+  if(!playlists.some(p=>p.name===name)){
+    toast('プレイリストが見つかりませんでした','error');
+    smartView=null; renderPlaylists(); return;
+  }
   smartView=null; renderPlaylists(name);
 }
 function selectSmartPlaylist(key){
   smartView=key; renderPlaylists();
 }
 function sideLoadPlaylist(name){
+  if(!playlists.some(p=>p.name===name)){
+    toast('プレイリストが見つかりませんでした','error');
+    smartView=null; renderPlaylists(); jumpTo('card-playlists'); return;
+  }
   smartView=null; renderPlaylists(name); jumpTo('card-playlists');
 }
 function sideLoadSmart(key){
@@ -3305,15 +3694,18 @@ function playPlaylist(shuffle){
   if(!items.length){ toast('曲がありません'); return; }
   queue=items.map(({t})=>cloneForQueue(t));
   currentIndex=-1;
-  if(shuffle){
-    if(!shuffleOn){ shuffleOn=true; }
-    rebuildShuffleOrder();
-    const first=queue.findIndex(t=>t.uid===shuffleOrder[0]);
-    renderSegs(); playAt(first>=0?first:0,{manual:true});
-  }else{
-    if(shuffleOn){ shuffleOn=false; shuffleOrder=[]; shufflePos=-1; renderSegs(); }
-    playAt(0,{manual:true});
+  // シャッフル設定そのものは勝手に変えない。
+  // シャッフル再生のときだけ、このキューの並びを混ぜて先頭から再生する
+  if(shuffle&&queue.length>1){
+    for(let i=queue.length-1;i>0;i--){
+      const j=Math.floor(Math.random()*(i+1));
+      [queue[i],queue[j]]=[queue[j],queue[i]];
+    }
   }
+  shuffleOverride=false;
+  if(shuffleOn) syncShuffleOrder();
+  renderSegs();
+  playAt(0,{manual:true});
   saveState();
 }
 function loadPlaylist(append){
@@ -3321,18 +3713,20 @@ function loadPlaylist(append){
   if(!items.length){ toast('曲がありません'); return; }
   const tracks=items.map(({t})=>cloneForQueue(t));
   if(append){ queue.push(...tracks); renderQueue(); saveState();
-    toast(tracks.length+'キューに追加しました'); }
+    toast(tracks.length+'曲をキューに追加しました'); }
   else playPlaylist(false);
 }
 function playPlaylistRow(pos){
   const items=playlistDisplayTracks();
-  if(!items[pos]) return;
+  if(!items[pos]){ toast('曲が見つかりませんでした','error'); return; }
   queue=items.map(({t})=>cloneForQueue(t));
-  currentIndex=-1; playAt(pos,{manual:true}); saveState();
+  currentIndex=-1; shuffleOverride=false;
+  playAt(pos,{manual:true}); saveState();
 }
 function addPlaylistRowNext(pos){
   const items=playlistDisplayTracks();
   if(items[pos]) addTrack(items[pos].t,'next');
+  else toast('曲が見つかりませんでした','error');
 }
 /* 並び替え・削除・移動（通常プレイリストのみ） */
 function playlistReorderable(){
@@ -3340,21 +3734,27 @@ function playlistReorderable(){
     && !($('playlistFilter').value||'').trim();
 }
 function movePlaylistTrack(i,delta){
-  const p=selectedPlaylist(); if(!p||smartView) return;
+  const p=selectedPlaylist();
+  if(!p||smartView){ toast('このプレイリストでは並び替えできません'); return; }
   const j=i+delta;
-  if(i<0||j<0||i>=p.tracks.length||j>=p.tracks.length) return;
+  if(i<0||j<0||i>=p.tracks.length||j>=p.tracks.length){
+    toast('これ以上移動できません'); return; }
   [p.tracks[i],p.tracks[j]]=[p.tracks[j],p.tracks[i]];
   renderPlaylists(p.name); saveState();
 }
 function removePlaylistTrack(i){
-  const p=selectedPlaylist(); if(!p||smartView||!p.tracks[i]) return;
+  const p=selectedPlaylist();
+  if(!p||smartView||!p.tracks[i]){ toast('曲が見つかりませんでした','error'); return; }
   const removed=p.tracks.splice(i,1)[0];
   renderPlaylists(p.name); saveState(); toast('外したよ: '+removed.title);
 }
 function movePlaylistTrackTo(i,targetName){
-  const p=selectedPlaylist(); if(!p||smartView||!targetName) return;
+  if(!targetName) return;
+  const p=selectedPlaylist();
+  if(!p||smartView){ toast('このプレイリストからは移動できません'); return; }
   const target=playlists.find(x=>x.name===targetName);
-  if(!target||target===p||!p.tracks[i]) return;
+  if(!target||target===p||!p.tracks[i]){
+    toast('移動先か曲が見つかりませんでした','error'); return; }
   const [t]=p.tracks.splice(i,1);
   target.tracks.push(cloneForQueue(t));
   renderPlaylists(p.name); saveState();
@@ -3362,17 +3762,31 @@ function movePlaylistTrackTo(i,targetName){
 }
 /* 曲をプレイリストへ追加（再生中・一覧共通） */
 function choosePlaylistForAdd(){
+  if(!playlists.length){
+    // プレイリスト0個でも無言で死なず、新規作成へ案内する
+    const raw=prompt('プレイリストがまだありません。新しいプレイリスト名を入力してください',
+      'プレイリスト 1');
+    if(raw===null) return null;
+    const name=String(raw).trim().slice(0,200);
+    if(!name){ toast('名前を入力してください'); return null; }
+    const p={id:uid(),name,tracks:[],icon:autoPlaylistIcon(name),iconManual:false};
+    playlists.push(p); return p;
+  }
   const lines=playlists.map((p,i)=>(i+1)+'. '+p.name+'（'+p.tracks.length+'曲）');
   const answer=prompt('追加先の番号を入力してください（0で新規作成）\n'+lines.join('\n'),'1');
   if(answer===null) return null;
   const n=parseInt(answer,10);
   if(n===0){
-    const name=prompt('新しいプレイリスト名','プレイリスト '+(playlists.length+1));
-    if(!name) return null;
+    const raw=prompt('新しいプレイリスト名','プレイリスト '+(playlists.length+1));
+    if(raw===null) return null;
+    const name=String(raw).trim().slice(0,200);
+    if(!name){ toast('名前を入力してください'); return null; }
     if(playlists.some(p=>p.name===name)){ toast('同じ名前のプレイリストがあります','error'); return null; }
-    const p={id:uid(),name,tracks:[]}; playlists.push(p); return p;
+    const p={id:uid(),name,tracks:[],icon:autoPlaylistIcon(name),iconManual:false};
+    playlists.push(p); return p;
   }
-  return playlists[n-1]||null;
+  if(!playlists[n-1]){ toast('番号が読み取れませんでした','error'); return null; }
+  return playlists[n-1];
 }
 function addTrackToPlaylist(t){
   if(!t){ toast('曲を選択してください'); return; }
@@ -3385,7 +3799,7 @@ function addTrackToPlaylist(t){
 }
 function addCurrentToPlaylist(){ addTrackToPlaylist(current()); }
 function addListedToPlaylist(ctx,key){
-  const t=findListed(ctx,key); if(t) addTrackToPlaylist(t);
+  const t=listedOrToast(ctx,key); if(t) addTrackToPlaylist(t);
 }
 /* YouTubeプレイリストURL取り込み */
 async function importYouTubePlaylist(){
@@ -3402,9 +3816,9 @@ async function importYouTubePlaylist(){
     const tracks=normalizeTracks(d.tracks,true);
     if(!tracks.length) throw new Error('曲が見つかりませんでした');
     const name=uniquePlaylistName(d.name||'YouTubeプレイリスト');
-    playlists.push({id:uid(),name,tracks});
+    playlists.push({id:uid(),name,tracks,icon:autoPlaylistIcon(name),iconManual:false});
     input.value=''; smartView=null;
-    renderPlaylists(name); saveState();
+    renderPlaylists(name); saveState(); setErr('');
     toast('「'+name+'」に'+tracks.length+'曲を取り込みました');
   }catch(e){ setErr('取り込みに失敗: '+e.message); }
   finally{ btn.disabled=false; setStatus(''); }
@@ -3423,13 +3837,17 @@ function renderSidePlaylists(){
   const el=$('sidePlaylists');
   const smart=SMART_PLAYLISTS.map(def=>{
     const tracks=smartTracks(def.key);
-    return '<button data-action="side-smart" data-key="'+def.key+'">'
+    const on=smartView===def.key;
+    return '<button class="'+(on?'on':'')+'" aria-pressed="'+on
+      +'" data-action="side-smart" data-key="'+def.key+'">'
       +playlistCoverHtml(tracks,def.name,'pl-cover-sm',def.key)
       +'<span class="pl-side-name">'+esc(def.name)+'</span>'
       +'<span>'+tracks.length+'曲</span></button>';
   }).join('');
+  const selectedName=smartView?null:($('playlistSelect')?$('playlistSelect').value:'');
   const mine=playlists.length?playlists.map(p=>
-    '<button data-action="side-playlist" data-name="'+esc(p.name)+'">'
+    '<button class="'+(p.name===selectedName?'on':'')+'" aria-pressed="'
+    +(p.name===selectedName)+'" data-action="side-playlist" data-name="'+esc(p.name)+'">'
     +playlistCoverHtml(p.tracks,p.name,'pl-cover-sm',null,p.icon)
     +'<span class="pl-side-name">'+esc(p.name)+'</span>'
     +'<span>'+p.tracks.length+'曲</span></button>').join('')
@@ -3440,6 +3858,8 @@ function renderPlaylistDetail(){
   const v=playlistView(), box=$('playlistDetail');
   $('playlistRenameBtn').disabled=!v||v.smart;
   $('playlistDeleteBtn').disabled=!v||v.smart;
+  const iconBtn=$('playlistIconBtn');
+  if(iconBtn) iconBtn.disabled=!v||v.smart;
   if(!v){ box.innerHTML=''; return; }
   const total=playlistTotal(v.tracks);
   const meta=v.tracks.length+'曲 ・ 合計 '+fmt(total.sec)
@@ -3573,6 +3993,7 @@ function downloadFile(name,text,type){
 }
 function exportPlaylist(kind){
   const v=playlistView(); if(!v){ toast('プレイリストを選択してください'); return; }
+  if(!v.tracks.length){ toast('書き出す曲がありません'); return; }
   if(kind==='json')
     downloadFile(v.name+'.json',
       JSON.stringify({name:v.name,tracks:v.tracks},null,2),'application/json');
@@ -3608,8 +4029,9 @@ $('importInput').addEventListener('change',async e=>{
     const name=uniquePlaylistName(typeof p.name==='string'?p.name:'読み込んだプレイリスト');
     const tracks=normalizeTracks(p.tracks,true);
     if(!tracks.length) throw new Error('曲が見つかりませんでした');
-    playlists.push({id:uid(),name,tracks});
-    smartView=null; renderPlaylists(name); saveState(); toast('読み込みました: '+name);
+    playlists.push({id:uid(),name,tracks,icon:autoPlaylistIcon(name),iconManual:false});
+    smartView=null; renderPlaylists(name); saveState(); setErr('');
+    toast('読み込みました: '+name);
   }catch(err){ toast('読み込みに失敗: '+err.message,'error'); }
   e.target.value='';
 });
@@ -3624,7 +4046,8 @@ function setSuggestIndex(i){
   if(!items.length){ suggestIndex=-1; return; }
   suggestIndex=((i%items.length)+items.length)%items.length;
   items.forEach((el,j)=>el.setAttribute('aria-selected',j===suggestIndex?'true':'false'));
-  activeQ().setAttribute('aria-activedescendant','sug-'+suggestIndex);
+  const box=suggestBox||$('suggestions');
+  activeQ().setAttribute('aria-activedescendant',box.id+'-opt-'+suggestIndex);
   items[suggestIndex].scrollIntoView({block:'nearest'});
 }
 function chooseSuggestion(i){
@@ -3635,14 +4058,18 @@ function chooseSuggestion(i){
   hideSuggestions(); searchAll(); return true;
 }
 function submitSearch(){
-  const q=($('q').value||$('q2').value).trim(); if(!q) return;
+  const q=($('q').value||$('q2').value).trim();
+  if(!q){ setErr('曲名かURLを入力してください'); return; }
   $('q').value=q; syncSearchInputs($('q'));
   hideSuggestions();
   if(/open\.spotify\.com\//i.test(q)) importSpotify(q);
   else if(/^(https?:\/\/|www\.|youtu\.be\/|music\.youtube\.com\/|youtube\.com\/)/i.test(q)) playQuery();
   else searchAll();
 }
+let spotifyBusy=false;
 async function importSpotify(url){
+  if(spotifyBusy){ toast('Spotify取り込み中です。少しお待ちください'); return; }
+  spotifyBusy=true;
   toast('Spotifyから曲一覧を取得中…');
   try{
     const d=await api('/api/spotify',{url});
@@ -3665,12 +4092,12 @@ async function importSpotify(url){
     if(!resolved.length){ toast('YouTubeで見つかる曲がありませんでした','error'); return; }
     const start=queue.length;
     queue.push(...resolved.map(t=>cloneForQueue(t)));
-    renderAll(); saveState();
+    renderAll(); saveState(); setErr('');
     toast(resolved.length+'曲を追加しました');
     playAt(start,{manual:true});
   }catch(e){
     toast('Spotify取り込みに失敗しました: '+e.message,'error');
-  }
+  }finally{ spotifyBusy=false; }
 }
 function qKeydown(e){
   if(e.isComposing||composing) return;
@@ -3690,7 +4117,7 @@ function showSuggestions(items){
   if(!items||!items.length){ hideSuggestions(); return; }
   box.innerHTML=items.map(it=>typeof it==='string'?it:(it&&it.keyword)||'')
     .filter(k=>k).map((k,i)=>
-    '<div role="option" id="sug-'+i+'" aria-selected="false" data-keyword="'+esc(capStr(k,200))+'">'+esc(k)+'</div>').join('');
+    '<div role="option" id="'+box.id+'-opt-'+i+'" aria-selected="false" data-keyword="'+esc(capStr(k,200))+'">'+esc(k)+'</div>').join('');
   box.style.display='block'; suggestIndex=-1;
   activeQ().setAttribute('aria-expanded','true');
   activeQ().removeAttribute('aria-activedescendant');
@@ -3706,7 +4133,9 @@ function suggest(e){
     syncSearchInputs(e.target); }
   if(!$('optSuggest').checked){ hideSuggestions(); return; }
   const q=activeQ().value.trim();
-  if(q.length<2||q.startsWith('http')){ hideSuggestions(); return; }
+  // URLは候補サービスへ送らない（大文字・www.・ドメイン直書き含む）
+  if(q.length<2||/^(https?:\/\/|www\.|youtu\.be\/|youtube\.com\/|music\.youtube\.com\/|open\.spotify\.com\/)/i.test(q)
+     ||q.includes('://')){ hideSuggestions(); return; }
   const key=q.toLowerCase(), hit=suggestCache.get(key);
   if(hit){ showSuggestions(hit); return; }
   if(composing) return;
@@ -3745,20 +4174,19 @@ async function uploadFiles(files){
   if(valid.length<list.length)
     toast((list.length-valid.length)+'個は形式またはサイズのため取り込めませんでした','error');
   if(!valid.length) return;
-  if(searchBusy>0){ toast('取得中です。完了後にもう一度お試しください','error'); return; }
   const form=new FormData();
   valid.forEach(f=>form.append('files',f));
-  if(!beginFetch('取り込み中…')) return;
+  const ft=beginFetch('取り込み中…');
   try{
     const r=await fetchWithTimeout('/api/upload',{method:'POST',body:form},600000);
     const d=await r.json(); if(!d.ok) throw new Error(d.error);
-    endFetch();
+    endFetch(ft);
     const tracks=normalizeTracks(d.tracks,true);
     if(!tracks.length){ toast('取り込める曲がありませんでした','error'); return; }
-    queue.push(...tracks); renderQueue(); saveState();
+    queue.push(...tracks); renderQueue(); saveState(); setErr('');
     toast(tracks.length+'曲を取り込みました');
     if(currentIndex<0) playAt(queue.length-tracks.length,{manual:true});
-  }catch(e){ endFetch(); setErr(e.message); }
+  }catch(e){ endFetch(ft); setErr(e.message); }
 }
 $('fileInput').addEventListener('change',e=>{ uploadFiles(e.target.files); e.target.value=''; });
 const drop=$('drop');
@@ -3788,11 +4216,13 @@ function saveSettings(){
   if(!$('optSuggest').checked) hideSuggestions();
   if($('optAutoplayRelated').checked) loadRelated(true);
   if(!$('optLyrics').checked) loadLyrics();
+  renderSearchHistory();
   renderNow(); saveState();
 }
 function clearHistory(){
-  if(!confirm('再生履歴と月別統計を消す？')) return;
-  historyList=[]; playLog=[]; renderAll(); saveState(); toast('履歴を削除しました');
+  if(!confirm('再生履歴・検索履歴と月別統計を消す？')) return;
+  historyList=[]; playLog=[]; searchHistory=[];
+  renderAll(); saveState(); toast('履歴を削除しました');
 }
 async function refreshCache(){
   try{
@@ -3810,12 +4240,13 @@ async function clearCache(){
   try{
     await api('/api/cache/clear',{});
     const wipe=t=>{ if(t&&t.area==='cache') t.file='';
-      if(t) delete t._prepareRetried; };
+      if(t){ delete t._prepareRetried; delete t._streamRetried; } };
     queue.forEach(wipe); favorites.forEach(wipe); historyList.forEach(wipe);
     relatedTracks.forEach(wipe); searchResultTracks.forEach(wipe);
     playlists.forEach(p=>p.tracks.forEach(wipe));
     prepareInflight.clear(); prefetchFails.clear(); lastErrorKey='';
-    refreshCache(); refreshVersion(); renderAll(); saveState(); toast('削除しました');
+    refreshCache(); refreshVersion(); renderAll(); saveState(); setErr('');
+    toast('削除しました（保存指定は残りますが、ファイルが無い曲はオフライン表示から外れます）');
   }catch(e){ toast('消せなかったよ: '+e.message,'error'); }
   finally{ clearingCache=false; $('clearCacheBtn').disabled=false; }
 }
@@ -3823,6 +4254,10 @@ function buildEqGrid(){
   $('eqGrid').innerHTML=EQ_FREQS.map((f,i)=>
     '<label><input type="range" min="-12" max="12" step="1" value="'+clampNum(eqBands[i],-12,12,0)
     +'" data-eq-index="'+i+'" aria-label="'+f+'Hz"><span>'+(f>=1000?(f/1000)+'k':f)+'Hz</span></label>').join('');
+  $('eqGrid').querySelectorAll('input[type=range]').forEach(el=>{
+    syncRangeFill(el);
+    el.addEventListener('input',()=>syncRangeFill(el));
+  });
 }
 function setEqBand(i,v){ eqBands[i]=clampNum(v,-12,12,0); eqMode='custom'; ensureAudioGraph(); renderSegs(); saveState(); }
 
@@ -3836,6 +4271,10 @@ function setAccent(a){ currentAccent=a; applyAppearance(); }
 function applyAppearance(){
   const [accent,soft]=ACCENTS[currentAccent]||ACCENTS.pink;
   document.documentElement.style.setProperty('--accent',accent);
+  const ACCENT2={blurple:'#8b9bff',pink:'#a259ff',green:'#1ed760',
+    orange:'#f2c94c',purple:'#c86dd7',red:'#ff5f6d'};
+  document.documentElement.style.setProperty('--accent-2',
+    ACCENT2[currentAccent]||ACCENT2.pink);
   const GRADS={blurple:'linear-gradient(120deg,#5865f2,#8b9bff 50%,#57f287)',
     pink:'linear-gradient(120deg,#fa2d48,#fc5c7d 45%,#a259ff)',
     green:'linear-gradient(120deg,#1db954,#1ed760 55%,#a8e063)',
@@ -3852,7 +4291,7 @@ function applyAppearance(){
     b.classList.toggle('on',b.dataset.theme===(document.body.dataset.theme||'dark')));
   document.querySelectorAll('#accentSeg button').forEach(b=>
     b.classList.toggle('on',b.dataset.accent===currentAccent));
-  syncAria(); saveState();
+  syncAria(); syncAllRangeFills(); saveState();
 }
 async function toggleNotify(){
   if($('optNotify').checked){
@@ -3875,31 +4314,66 @@ function notifyTrack(t){
     new Notification(t.title,{body:t.artist||'Music Player',icon:safeThumb(t.thumbnail)||undefined});
   }
 }
+function tauriWindow(){
+  try{
+    const T=window.__TAURI__;
+    if(!T) return null;
+    if(T.window&&typeof T.window.getCurrentWindow==='function')
+      return T.window.getCurrentWindow();
+    if(T.webviewWindow&&typeof T.webviewWindow.getCurrentWebviewWindow==='function')
+      return T.webviewWindow.getCurrentWebviewWindow();
+    if(T.window&&T.window.appWindow) return T.window.appWindow;
+    return null;
+  }catch(e){ return null; }
+}
+function hasWindowControl(){
+  const w=tauriWindow();
+  return !!((w&&(typeof w.setAlwaysOnTop==='function'||typeof w.setSize==='function'))
+    ||(window.pywebview&&window.pywebview.api));
+}
+function syncWindowControls(){
+  const w=tauriWindow();
+  const py=!!(window.pywebview&&window.pywebview.api);
+  const canOnTop=!!((w&&typeof w.setAlwaysOnTop==='function')||py);
+  const canSize=!!((w&&typeof w.setSize==='function')||py);
+  const onTop=$('optOnTop');
+  if(onTop){
+    onTop.disabled=!canOnTop;
+    onTop.title=canOnTop?'':'この環境（ブラウザ）では利用できません';
+    const label=$('optOnTopLabel');
+    if(label) label.textContent=canOnTop?'常に最前面（アプリ窓のみ）'
+      :'常に最前面（アプリ窓のみ・この環境では利用不可）';
+  }
+  document.querySelectorAll('.window-size-btn').forEach(b=>{
+    b.disabled=!canSize;
+    b.title=canSize?'':'この環境（ブラウザ）では利用できません';
+  });
+}
 async function setOnTop(silent){
   const v=$('optOnTop').checked;
   try{
-    if(window.pywebview&&window.pywebview.api) await window.pywebview.api.set_on_top(v);
+    const w=tauriWindow();
+    if(w&&typeof w.setAlwaysOnTop==='function') await w.setAlwaysOnTop(v);
+    else if(window.pywebview&&window.pywebview.api) await window.pywebview.api.set_on_top(v);
     else if(!silent) toast('最前面表示はアプリ版でのみ利用できます');
   }catch(e){ if(!silent) toast('最前面表示にできませんでした','error'); }
-  saveSettings();
-}
-
-function tauriWindow(){
-  try{ return window.__TAURI__&&window.__TAURI__.window
-    ? window.__TAURI__.window.getCurrentWindow() : null; }catch(e){ return null; }
+  syncWindowControls();
+  if(!silent) saveSettings();
 }
 async function syncFullscreenBtn(){
   const btn=$('fullscreenBtn'); if(!btn) return;
   let on=!!document.fullscreenElement;
   const w=tauriWindow();
-  if(w){ try{ on=await w.isFullscreen(); }catch(e){} }
+  if(w&&typeof w.isFullscreen==='function'){ try{ on=await w.isFullscreen(); }catch(e){} }
   btn.setAttribute('aria-pressed',on?'true':'false');
   btn.textContent=on?'全画面を終了':'全画面';
 }
 async function toggleFullscreen(){
   const w=tauriWindow();
   try{
-    if(w){ await w.setFullscreen(!(await w.isFullscreen())); }
+    if(w&&typeof w.setFullscreen==='function'&&typeof w.isFullscreen==='function'){
+      await w.setFullscreen(!(await w.isFullscreen()));
+    }
     else if(document.fullscreenElement){ await document.exitFullscreen(); }
     else{ await document.documentElement.requestFullscreen(); }
   }catch(e){ toast('全画面にできませんでした','error'); }
@@ -3908,8 +4382,23 @@ async function toggleFullscreen(){
 window.addEventListener('resize',()=>{ syncFullscreenBtn(); restoreLyricsScroll(); });
 document.addEventListener('fullscreenchange',syncFullscreenBtn);
 async function setWindowSize(w,h){
-  if(window.pywebview&&window.pywebview.api) await window.pywebview.api.set_size(w,h);
-  else toast('ウィンドウサイズの変更はアプリ版でのみ利用できます');
+  try{
+    const win=tauriWindow();
+    if(win&&typeof win.setSize==='function'){
+      const T=window.__TAURI__||{};
+      const LogicalSize=(T.window&&T.window.LogicalSize)
+        ||(T.dpi&&T.dpi.LogicalSize)||null;
+      if(LogicalSize) await win.setSize(new LogicalSize(w,h));
+      else await win.setSize({type:'Logical',width:w,height:h});
+      toast('ウィンドウサイズを変更しました');
+    }
+    else if(window.pywebview&&window.pywebview.api){
+      await window.pywebview.api.set_size(w,h);
+      toast('ウィンドウサイズを変更しました');
+    }
+    else toast('ウィンドウサイズの変更はアプリ版でのみ利用できます');
+  }catch(e){ toast('ウィンドウサイズを変更できませんでした','error'); }
+  syncWindowControls();
 }
 async function refreshVersion(){
   try{
@@ -3929,10 +4418,14 @@ async function updateYtdlp(){
   finally{ updatingYtdlp=false; $('updateYtdlpBtn').disabled=false; }
 }
 async function openFolder(name){
-  try{ await api('/api/open-folder',{name}); }
+  try{ await api('/api/open-folder',{name}); toast('フォルダを開きました'); }
   catch(e){ toast('開けなかったよ: '+e.message,'error'); }
 }
 function exportAllData(){
+  if(stateLoadFailed&&!stateDataLoaded){
+    toast('保存データを読み込めていないため、空のデータを書き出しません。再読み込みしてください','error');
+    return;
+  }
   downloadFile('music-player-data.json',JSON.stringify(snapshot(),null,2),'application/json');
 }
 $('importAllInput').addEventListener('change',async e=>{
@@ -3964,6 +4457,7 @@ async function resetAllData(){
   location.reload();
 }
 function dedupeQueue(){
+  if(!queue.length){ toast('キューは空です'); return; }
   const seen=new Set(), cur=current();
   if(cur) seen.add(trackKey(cur));
   queue=queue.filter(t=>{
@@ -3977,6 +4471,7 @@ function dedupeQueue(){
   renderQueue(); saveState(); toast('重複を削除しました');
 }
 function sortQueue(){
+  if(!queue.length){ toast('キューは空です'); return; }
   const cur=current(), curIdx=currentIndex;
   const rest=queue.filter(t=>t!==cur)
     .sort((a,b)=>a.title.localeCompare(b.title,'ja'));
@@ -4008,7 +4503,7 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='Escape') closeLyricsFull();
 });
 window.addEventListener('beforeunload',()=>{
-  if(suppressUnloadSave) return;
+  if(suppressUnloadSave||!stateReady||stateLoadFailed) return;
   const s=snapshot();
   try{ localStorage.setItem('disco-apple-player',JSON.stringify(s)); }catch(e){}
   const body=JSON.stringify({state:s});
@@ -4048,7 +4543,7 @@ document.addEventListener('click',e=>{
   else if(a==='add') addListed(ctx,key,'queue');
   else if(a==='fav') favListed(ctx,key);
   else if(a==='hist-remove'){
-    const t=findListed(ctx,key);
+    const t=listedOrToast(ctx,key);
     if(t){
       const k=trackKey(t);
       historyList=historyList.filter(h=>trackKey(h)!==k);
@@ -4057,8 +4552,11 @@ document.addEventListener('click',e=>{
     }
   }
   else if(a==='pl') addListedToPlaylist(ctx,key);
-  else if(a==='pin'){ const t=findListed(ctx,key); if(t) pinTrack(t); }
-  else if(a==='chapter'){ audio.currentTime=clampNum(el.dataset.time,0,86400,0);
+  else if(a==='pin'){ const t=listedOrToast(ctx,key); if(t) pinTrack(t); }
+  else if(a==='chapter'){
+    if(!current()){ toast('曲を選択してください'); return; }
+    audio.currentTime=clampNum(el.dataset.time,0,86400,0);
+    endedAtQueueEnd=false;
     lastPosForStats=audio.currentTime; renderProgress(); }
   else if(a==='jump-search'){ jumpTo('card-search'); $('q').focus(); }
   else if(a==='smart-playlist') selectSmartPlaylist(key);
@@ -4103,8 +4601,13 @@ document.addEventListener('error',e=>{
   }
 },true);
 function syncRangeFill(el){
+  if(!el) return;
   const min=+el.min||0, max=+el.max||100, v=+el.value||0;
-  el.style.setProperty('--fill',((v-min)/(max-min)*100)+'%');
+  const pct=max>min?Math.max(0,Math.min(100,(v-min)/(max-min)*100)):0;
+  el.style.setProperty('--fill',pct+'%');
+}
+function syncAllRangeFills(){
+  document.querySelectorAll('input[type=range]').forEach(syncRangeFill);
 }
 function bindStatic(){
   document.querySelectorAll('input[type=range]').forEach(el=>{
@@ -4120,7 +4623,7 @@ function bindStatic(){
   $('volume').addEventListener('input',e=>setVolume(e.target.value));
   $('pan').addEventListener('input',e=>setPan(e.target.value));
   $('lyricsSource').addEventListener('change',e=>setLyricsSource(e.target.value));
-  $('captionTrack').addEventListener('change',e=>{ if(e.target.value) setLyricsSource(e.target.value); });
+  $('captionTrack').addEventListener('change',e=>setLyricsSource(e.target.value));
   $('outputDevice').addEventListener('change',e=>setOutputDevice(e.target.value));
   $('optSpatial').addEventListener('change',()=>{ ensureAudioGraph(); applySpatial(); saveState(); });
   $('spatialStrength').addEventListener('input',()=>{ ensureAudioGraph(); applySpatial(); saveState(); });
@@ -4133,7 +4636,10 @@ function bindStatic(){
   $('playlistImportUrl').addEventListener('keydown',e=>{
     if(e.key==='Enter'&&!e.isComposing) importYouTubePlaylist();
   });
-  $('playlistSelect').addEventListener('change',e=>selectPlaylist(e.target.value));
+  $('playlistSelect').addEventListener('change',e=>{
+    if(e.target.value) selectPlaylist(e.target.value);
+    else toast('プレイリストがまだありません。「＋ 新規プレイリスト」から作れます');
+  });
   $('playlistFilter').addEventListener('input',renderPlaylistTracks);
   $('playlistSort').addEventListener('change',renderPlaylistTracks);
   ['optNormalize','optSponsor','optSilence','optVisualizer','optAutoplayRelated',
@@ -4150,14 +4656,26 @@ bindStatic();
 (async function init(){
   buildEqGrid();
   await loadState();
-  buildEqGrid();
-  $('volume').value=volume;
-  lyricsOffsetBy(0);
-  renderLyricsSourceOptions();
-  renderAll(); renderLyrics(); syncAria();
-  applySpeed(); applyVolume();
-  refreshCache(); refreshVersion(); applyAppearance(); drawVisualizer();
-  if(current()) loadLyrics();
+  // 初期描画で無条件に保存しない（前回位置などを0で上書きしない）
+  const wasReady=stateReady;
+  stateReady=false;
+  try{
+    buildEqGrid();
+    $('volume').value=volume;
+    lyricsOffsetBy(0);
+    renderLyricsSourceOptions();
+    renderAll(); renderLyrics(); syncAria();
+    applySpeed(); applyVolume();
+    applyAppearance(); drawVisualizer();
+    syncAllRangeFills(); syncWindowControls(); renderRadioState(); updateSleepLabel();
+    syncFullscreenBtn();
+  }finally{
+    stateReady=wasReady;
+  }
+  refreshCache(); refreshVersion();
+  if(current()&&$('optLyrics').checked) loadLyrics();
+  // Tauri/pywebview の注入が遅れた場合にもう一度だけ確認する
+  setTimeout(syncWindowControls,800);
 })();
 </script>
 </body>

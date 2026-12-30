@@ -4,7 +4,8 @@
 //! LRCLIB / Musixmatch / NetEase / Kugou / QQ Music / Kuwo / YouTube字幕 /
 //! Genius / VocaDB系 / Uta-Net / J-Lyric.net / PetitLyrics / lyrics.ovh /
 //! AZLyrics / Vagalume / Letras / YouTube概要欄 を並行に試し、
-//! 同期歌詞を優先して返す。指定ソースで取れなければ全ソースに切り替える。
+//! 同期歌詞を優先して返す。指定ソースで取れなければ他ソースへは切り替えず、
+//! 結果なしを返す（指定を効かせるため）。
 //! Whisper文字起こしは移植していない。
 
 use regex::Regex;
@@ -111,6 +112,65 @@ impl Ctx {
 
 // ===== 共通ヘルパー =====
 
+/// プライベートIP・ループバック・内部ホスト名かどうか。
+/// リダイレクト先や応答中URLが内部アドレスへ向いていたら開かないために使う。
+/// 公開ホスト名がDNSで内部IPへ解決されるケース（DNSリバインディング）は
+/// ここでは判定できない。
+fn ipv4_is_internal(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || o[0] == 0 // 0.0.0.0/8
+        || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // ベンチマーク 198.18.0.0/15
+        || o[0] >= 240 // 240.0.0.0/4（予約）
+}
+
+fn ipv6_is_internal(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return ipv4_is_internal(v4);
+    }
+    let seg = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // ドキュメント用
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 破棄専用
+}
+
+fn host_is_internal(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(&host);
+    if host.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ipv4_is_internal(ip);
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return ipv6_is_internal(ip);
+    }
+    // ドットの無い単一ラベルや内部向けサフィックスは内部ホストとみなす
+    !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".intranet")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".corp")
+        || host.ends_with(".home")
+}
+
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -122,6 +182,14 @@ fn client() -> &'static reqwest::Client {
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.url().scheme() != "https" {
                     attempt.error("redirect to non-https blocked")
+                } else if attempt
+                    .url()
+                    .host_str()
+                    .map(host_is_internal)
+                    .unwrap_or(true)
+                {
+                    // 公開サイトを装って内部アドレスへ飛ばすリダイレクトを止める
+                    attempt.error("redirect to internal address blocked")
                 } else if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
                 } else {
@@ -291,7 +359,10 @@ fn url_allowed(url: &str, allowed_suffixes: &[&str]) -> bool {
         .next()
         .unwrap_or("");
     let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if host.is_empty()
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || host_is_internal(&host)
+    {
         return false;
     }
     allowed_suffixes
@@ -478,7 +549,9 @@ fn clean_title(title: &str) -> String {
     let t = suffix.replace_all(&t, " ");
     static FEAT: OnceLock<Regex> = OnceLock::new();
     let feat = FEAT.get_or_init(|| {
-        Regex::new(r"(?i)\s*(feat\.?|ft\.?|featuring|with)\s+.+$").unwrap()
+        // "with" は曲名の一部（Stay With Me 等）なので除去対象にしない。
+        // 語頭境界も要求し Defeat のような語を壊さない。
+        Regex::new(r"(?i)[\s(\[]+(feat|ft|featuring)\.?\s+.+$").unwrap()
     });
     let t = feat.replace_all(&t, " ");
     let t = t.trim().trim_matches(['-', '–', '—', '|', '/']).trim();
@@ -660,25 +733,185 @@ fn similarity(a: &str, b: &str) -> f64 {
     2.0 * prev[b.len()] as f64 / (a.len() + b.len()) as f64
 }
 
-/// 候補が対象曲らしいかの足切り。曲名がほぼ一致すれば歌手表記違い
-/// （ローマ字/漢字）でも通し、曲名が中程度なら歌手の一致も要求する。
-fn match_ok(ctx: &Ctx, cand_track: &str, cand_artist: &str) -> bool {
-    let title_sim = similarity(&clean_title(&ctx.track), &clean_title(cand_track));
+/// 候補の再生時間（秒）が対象と25秒超ずれていたら別曲・別バージョンとして
+/// 全ソース共通で棄却する。どちらか不明なら時間では棄却しない。
+fn duration_diff(ctx: &Ctx, cand_duration: Option<f64>) -> Option<f64> {
+    let cand = cand_duration.filter(|d| d.is_finite() && *d > 0.0)?;
+    if ctx.duration > 0.0 {
+        Some((cand - ctx.duration).abs())
+    } else {
+        None
+    }
+}
+
+fn duration_ok(ctx: &Ctx, cand_duration: Option<f64>) -> bool {
+    duration_diff(ctx, cand_duration).map_or(true, |diff| diff <= 25.0)
+}
+
+/// "歌手 - 曲名" / "曲名 - 歌手" 形式を左右に割る。
+fn split_dash(s: &str) -> Option<(String, String)> {
+    static SEP: OnceLock<Regex> = OnceLock::new();
+    let sep = SEP.get_or_init(|| Regex::new(r"\s[-–—]\s").unwrap());
+    let parts: Vec<&str> = sep.splitn(s, 2).collect();
+    if parts.len() == 2 && !parts[0].trim().is_empty() && !parts[1].trim().is_empty() {
+        Some((parts[0].trim().to_string(), parts[1].trim().to_string()))
+    } else {
+        None
+    }
+}
+
+/// 短い曲名（正規化後1〜2文字）に版違いの接尾辞が付いただけの候補か。
+/// 例: 「愛」に対する「愛 Live」。「愛のうた」のような別曲は通さない。
+fn short_title_variant(track: &str, cand_track: &str) -> bool {
+    let t = norm_text(&clean_title(track));
+    let c = norm_text(&clean_title(cand_track));
+    if t.is_empty() || t.chars().count() > 2 {
+        return false;
+    }
+    let Some(extra) = c.strip_prefix(&t) else {
+        return false;
+    };
+    matches!(
+        extra,
+        "live" | "remix" | "ver" | "version" | "acoustic" | "instrumental"
+            | "karaoke" | "cover" | "edit" | "mix" | "remaster" | "short"
+            | "full" | "tv" | "size" | "movie" | "original" | "demo"
+            | "reprise" | "らいぶ" | "りみっくす" | "ばーじょん"
+            | "あこーすてぃっく" | "いんすと" | "からおけ" | "かばー"
+    )
+}
+
+/// 1つの解釈（曲名・歌手の組同士）でのマッチ判定。
+fn match_one(
+    track: &str,
+    artist: &str,
+    cand_track: &str,
+    cand_artist: &str,
+    dur_diff: Option<f64>,
+) -> bool {
+    if dur_diff.map_or(false, |diff| diff > 25.0) {
+        return false;
+    }
+    let title_sim = similarity(&clean_title(track), &clean_title(cand_track));
+    let artist_known = !artist.is_empty() && !cand_artist.is_empty();
+    let artist_sim = if artist_known {
+        similarity(artist, cand_artist)
+            .max(similarity(&clean_title(artist), &clean_title(cand_artist)))
+    } else {
+        0.0
+    };
+    // 曲名完全一致はローマ字/かな表記違いの歌手でも通す
+    // （例: 転生林檎 / ピノキオピー 対 PinocchioP）。
+    // ただし歌手が極端に違い、かつ時間差も大きいものは別曲として棄却する。
+    if title_sim >= 0.95 {
+        // 歌手極端不一致＋時間差25秒超は冒頭の足切りで棄却済み。
+        // それ以内は表記違いとして通す（プレーン取りこぼし防止）。
+        return true;
+    }
+    // 短い曲名は類似度が低く出やすいので、歌手がしっかり一致し
+    // 版違い接尾辞だけの候補はゲートを緩める。
+    if artist_known && artist_sim >= 0.85 && short_title_variant(track, cand_track) {
+        return true;
+    }
     if title_sim < 0.55 {
         return false;
     }
-    if ctx.artist.is_empty() || cand_artist.is_empty() {
+    if !artist_known {
         return title_sim >= 0.8;
-    }
-    let artist_sim = similarity(&ctx.artist, cand_artist)
-        .max(similarity(&clean_title(&ctx.artist), &clean_title(cand_artist)));
-    // 曲名完全一致はローマ字/かな表記違いの歌手でも通す
-    // （再生時間での棄却は各ソース側で行う）
-    if title_sim >= 0.95 {
-        return true;
     }
     title_sim >= 0.8 && artist_sim >= 0.35
         || title_sim >= 0.65 && artist_sim >= 0.6
+}
+
+/// 候補が対象曲らしいかの足切り（候補の再生時間が分かる版）。
+/// 歌手が分かっていても「歌手 - 曲名」形式の分割を両側で試し、
+/// どちらの解釈でも一致すれば通す。
+fn match_ok_dur(
+    ctx: &Ctx,
+    cand_track: &str,
+    cand_artist: &str,
+    cand_duration: Option<f64>,
+) -> bool {
+    if !duration_ok(ctx, cand_duration) {
+        return false;
+    }
+    let dur_diff = duration_diff(ctx, cand_duration);
+    // 対象側の解釈: そのまま / 曲名欄の分割 / タイトルの分割
+    let mut ctx_pairs: Vec<(String, String)> =
+        vec![(ctx.track.clone(), ctx.artist.clone())];
+    if let Some((left, right)) = split_dash(&ctx.track) {
+        ctx_pairs.push((right.clone(), left.clone()));
+        ctx_pairs.push((left, right));
+    }
+    if let Some((left, right)) = split_dash(&clean_title(&ctx.title)) {
+        // タイトル分割は、どちらかが既知の曲名・歌手に近いときだけ使う
+        // （無関係なタイトル分割で誤マッチを増やさない）
+        let related = [&left, &right].iter().any(|side| {
+            similarity(side, &ctx.track) >= 0.5
+                || (!ctx.artist.is_empty() && similarity(side, &ctx.artist) >= 0.5)
+        });
+        if related {
+            ctx_pairs.push((right.clone(), left.clone()));
+            ctx_pairs.push((left, right));
+        }
+    }
+    // 候補側の解釈: そのまま / 曲名欄の分割
+    let mut cand_pairs: Vec<(String, String)> =
+        vec![(cand_track.to_string(), cand_artist.to_string())];
+    if let Some((left, right)) = split_dash(cand_track) {
+        cand_pairs.push((right.clone(), left.clone()));
+        cand_pairs.push((left, right));
+    }
+    if ctx_pairs.iter().any(|(track, artist)| {
+        cand_pairs.iter().any(|(ct, ca)| {
+            match_one(track, artist, ct, ca, dur_diff)
+        })
+    }) {
+        return true;
+    }
+    // 候補の曲名欄に「曲名 歌手名」が連結されている形式（Kugou等）
+    if !ctx.artist.is_empty() {
+        let combined = norm_text(cand_track);
+        let track_norm = norm_text(&clean_title(&ctx.track));
+        let artist_norm = norm_text(&ctx.artist);
+        if track_norm.chars().count() >= 2
+            && artist_norm.chars().count() >= 2
+            && combined.contains(&track_norm)
+            && combined.contains(&artist_norm)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_ok(ctx: &Ctx, cand_track: &str, cand_artist: &str) -> bool {
+    match_ok_dur(ctx, cand_track, cand_artist, None)
+}
+
+/// 検索結果リンクのアンカーテキストでの検証。空アンカーは不採用。
+/// `query_included_artist` は検索クエリに歌手を含めたソース用で、
+/// アンカーが曲名だけでも中程度の曲名一致を許す
+/// （match_ok の「曲名0.65＋歌手0.6」相当を検索側の歌手条件で代替）。
+/// 戻り値は並び替え用スコア。不採用なら None。
+fn anchor_match_score(
+    ctx: &Ctx,
+    anchor: &str,
+    query_included_artist: bool,
+) -> Option<f64> {
+    let anchor = anchor.trim();
+    if anchor.is_empty() {
+        return None;
+    }
+    if match_ok(ctx, anchor, "") {
+        let title_sim = similarity(&clean_title(&ctx.track), &clean_title(anchor));
+        return Some(1.0 + title_sim);
+    }
+    let title_sim = similarity(&clean_title(&ctx.track), &clean_title(anchor));
+    if query_included_artist && !ctx.artist.is_empty() && title_sim >= 0.65 {
+        return Some(title_sim);
+    }
+    None
 }
 
 /// 歌手名・曲名の推定（Python版 _lyrics_meta 相当）。
@@ -686,12 +919,23 @@ fn lyrics_meta(title: &str, artist_in: &str, track_in: &str) -> (String, String)
     let mut artist = artist_in.to_string();
     let mut track = track_in.to_string();
     if track.is_empty() {
-        static SEP: OnceLock<Regex> = OnceLock::new();
-        let sep = SEP.get_or_init(|| Regex::new(r"\s[-–—]\s").unwrap());
-        let parts: Vec<&str> = sep.splitn(title, 2).collect();
-        if artist.is_empty() && parts.len() == 2 {
-            artist = parts[0].trim().to_string();
-            track = clean_title(parts[1]);
+        if let Some((left, right)) = split_dash(title) {
+            if artist.is_empty() {
+                artist = left;
+                track = clean_title(&right);
+            } else {
+                // 歌手が分かっていてもタイトル分割を試す。
+                // 歌手に近い側を歌手側とみなし、反対側を曲名にする。
+                let left_sim = similarity(&artist, &left);
+                let right_sim = similarity(&artist, &right);
+                if left_sim >= 0.5 && left_sim >= right_sim {
+                    track = clean_title(&right);
+                } else if right_sim >= 0.5 {
+                    track = clean_title(&left);
+                } else {
+                    track = clean_title(title);
+                }
+            }
         } else {
             track = clean_title(title);
         }
@@ -831,6 +1075,50 @@ async fn lrclib_get(path: &str, params: &[(&str, &str)]) -> Option<Value> {
     http_json(&url, &[("User-Agent", "Disco-Apple (Discord music bot)")]).await
 }
 
+/// LRCLIB候補1件を結果化する。時間差の棄却は同期歌詞中心:
+/// 25秒超は候補ごと棄却、20秒超は同期歌詞だけ捨てて
+/// プレーンが正しければプレーンで採用する（取りこぼし防止）。
+fn lrclib_candidate_result(ctx: &Ctx, c: &Value) -> Option<LyricsResult> {
+    if !match_ok_dur(
+        ctx,
+        &jstr(c, "trackName"),
+        &jstr(c, "artistName"),
+        Some(jf64(c, "duration")),
+    ) {
+        return None;
+    }
+    let diff = duration_diff(ctx, Some(jf64(c, "duration"))).unwrap_or(0.0);
+    let lines = if diff > 20.0 {
+        Vec::new()
+    } else {
+        clean_synced(parse_lrc(&jstr(c, "syncedLyrics")), ctx.duration)
+    };
+    let plain = jstr(c, "plainLyrics")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !is_credit_line(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.len() < 4 && plain.chars().count() < 60 {
+        return None;
+    }
+    Some(LyricsResult {
+        plain: if plain.is_empty() {
+            lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            plain
+        },
+        lines: if lines.len() >= 4 { lines } else { Vec::new() },
+        track: jstr(c, "trackName"),
+        artist: jstr(c, "artistName"),
+        provider: "LRCLIB".to_string(),
+    })
+}
+
 async fn fetch_lrclib(ctx: Ctx) -> Option<LyricsResult> {
     let mut candidates: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -902,12 +1190,8 @@ async fn fetch_lrclib(ctx: Ctx) -> Option<LyricsResult> {
         return None;
     }
     let score = |c: &Value| -> f64 {
-        let diff = if ctx.duration > 0.0 && jf64(c, "duration") > 0.0 {
-            (jf64(c, "duration") - ctx.duration).abs()
-        } else {
-            0.0
-        };
-        let title_sim = similarity(&ctx.track, &jstr(c, "trackName"))
+        let diff = duration_diff(&ctx, Some(jf64(c, "duration"))).unwrap_or(0.0);
+        let title_sim = similarity(&clean_title(&ctx.track), &clean_title(&jstr(c, "trackName")))
             .max(similarity(&cleaned, &jstr(c, "trackName")));
         let artist_sim = if ctx.artist.is_empty() {
             0.5
@@ -915,69 +1199,25 @@ async fn fetch_lrclib(ctx: Ctx) -> Option<LyricsResult> {
             similarity(&ctx.artist, &jstr(c, "artistName"))
         };
         let synced = !jstr(c, "syncedLyrics").is_empty();
-        let bad_synced = synced && ctx.duration > 0.0 && diff > 20.0;
-        title_sim * 50.0 + artist_sim * 30.0 - diff.min(60.0) * 1.5
+        let has_plain = jstr(c, "plainLyrics").chars().count() >= 60;
+        let bad_synced = synced && diff > 20.0;
+        // プレーンとして使える候補は時間差ペナルティを軽くし、
+        // 同期歌詞のタイミングずれだけで正解プレーンを沈めない。
+        let diff_penalty = if has_plain {
+            diff.min(25.0) * 0.5
+        } else {
+            diff.min(60.0) * 1.5
+        };
+        title_sim * 50.0 + artist_sim * 30.0 - diff_penalty
             + if synced && !bad_synced { 15.0 } else { 0.0 }
-            - if bad_synced { 40.0 } else { 0.0 }
+            - if bad_synced && !has_plain { 40.0 } else { 0.0 }
     };
     sort_by_score_desc(&mut candidates, &score);
-    // 誤マッチ足切りを通る最上位候補だけ採用
-    let best = candidates.iter().find(|c| {
-        let title_sim = similarity(&clean_title(&ctx.track), &clean_title(&jstr(c, "trackName")));
-        let artist_sim = similarity(&ctx.artist, &jstr(c, "artistName"));
-        let dur_diff = if ctx.duration > 0.0 && jf64(c, "duration") > 0.0 {
-            (jf64(c, "duration") - ctx.duration).abs()
-        } else {
-            0.0
-        };
-        // 再生時間が大きく違う候補は別曲・別バージョンとして棄却
-        if dur_diff > 25.0 {
-            return false;
-        }
-        if title_sim >= 0.95 {
-            return ctx.artist.is_empty() || artist_sim >= 0.2;
-        }
-        title_sim >= 0.8 && (ctx.artist.is_empty() || artist_sim >= 0.35)
-    })?;
-    let diff = if ctx.duration > 0.0 && jf64(best, "duration") > 0.0 {
-        (jf64(best, "duration") - ctx.duration).abs()
-    } else {
-        0.0
-    };
-    // 時間差が大きい同期歌詞はタイミングが合わないので使わない
-    let lines = if diff > 20.0 {
-        Vec::new()
-    } else {
-        clean_synced(parse_lrc(&jstr(best, "syncedLyrics")), ctx.duration)
-    };
-    let plain_raw = jstr(best, "plainLyrics");
-    let plain = plain_raw
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !is_credit_line(l))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if lines.len() < 4 && plain.chars().count() < 60 {
-        return None;
-    }
-    if lines.len() < 4 && diff > 45.0 {
-        return None;
-    }
-    Some(LyricsResult {
-        plain: if plain.is_empty() {
-            lines
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            plain
-        },
-        lines: if lines.len() >= 4 { lines } else { Vec::new() },
-        track: jstr(best, "trackName"),
-        artist: jstr(best, "artistName"),
-        provider: "LRCLIB".to_string(),
-    })
+    // 足切りを通り、実際に使える最上位候補を採用する。
+    // 上位が同期歌詞だけ＋時間差大で使えなくても次の候補を試す。
+    candidates
+        .iter()
+        .find_map(|c| lrclib_candidate_result(&ctx, c))
 }
 
 // ===== Musixmatch =====
@@ -1069,16 +1309,19 @@ async fn fetch_musixmatch(ctx: Ctx) -> Option<LyricsResult> {
         })
         .unwrap_or_default();
     tracks.retain(|t| jbool(t, "has_subtitles") || jbool(t, "has_lyrics"));
-    tracks.retain(|t| match_ok(&ctx, &jstr(t, "track_name"), &jstr(t, "artist_name")));
+    tracks.retain(|t| {
+        match_ok_dur(
+            &ctx,
+            &jstr(t, "track_name"),
+            &jstr(t, "artist_name"),
+            Some(jf64(t, "track_length")),
+        )
+    });
     if tracks.is_empty() {
         return None;
     }
     let score = |tr: &Value| -> f64 {
-        let diff = if ctx.duration > 0.0 {
-            (jf64(tr, "track_length") - ctx.duration).abs()
-        } else {
-            0.0
-        };
+        let diff = duration_diff(&ctx, Some(jf64(tr, "track_length"))).unwrap_or(0.0);
         similarity(&ctx.track, &jstr(tr, "track_name")) * 50.0
             + if ctx.artist.is_empty() {
                 15.0
@@ -1171,16 +1414,19 @@ async fn fetch_netease(ctx: Ctx) -> Option<LyricsResult> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    songs.retain(|song| match_ok(&ctx, &jstr(song, "name"), &artists_of(song)));
+    songs.retain(|song| {
+        match_ok_dur(
+            &ctx,
+            &jstr(song, "name"),
+            &artists_of(song),
+            Some(jf64(song, "dt") / 1000.0),
+        )
+    });
     if songs.is_empty() {
         return None;
     }
     let score = |song: &Value| -> f64 {
-        let diff = if ctx.duration > 0.0 {
-            (jf64(song, "dt") / 1000.0 - ctx.duration).abs()
-        } else {
-            0.0
-        };
+        let diff = duration_diff(&ctx, Some(jf64(song, "dt") / 1000.0)).unwrap_or(0.0);
         similarity(&ctx.track, &jstr(song, "name")) * 50.0
             + if ctx.artist.is_empty() {
                 15.0
@@ -1244,6 +1490,8 @@ async fn fetch_netease(ctx: Ctx) -> Option<LyricsResult> {
 struct CaptionSource {
     track: CaptionTrack,
     base_url: String,
+    /// 同一言語・同一種別が複数あるときの品質順位（小さいほど優先）。
+    quality: (u8, u8),
 }
 
 fn lang_display_name(lang: &str, fallback: &str) -> String {
@@ -1346,7 +1594,7 @@ async fn caption_sources(video_id: &str) -> Vec<CaptionSource> {
     };
     let rest = &page[start + "\"captionTracks\":".len()..];
     let Some(arr_start) = rest.find('[') else {
-        return Vec::new();
+        return caption_sources_innertube(video_id).await;
     };
     // 対応する ] までを走査
     let bytes = rest.as_bytes();
@@ -1380,12 +1628,17 @@ async fn caption_sources(video_id: &str) -> Vec<CaptionSource> {
         }
     }
     let Some(end) = end else {
-        return Vec::new();
+        return caption_sources_innertube(video_id).await;
     };
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&rest[arr_start..end]) else {
         return caption_sources_innertube(video_id).await;
     };
-    parse_caption_items_impl(items)
+    // captionTracks が空配列・全件除外でも Innertube 予備を試す
+    let sources = parse_caption_items_impl(items);
+    if sources.is_empty() {
+        return caption_sources_innertube(video_id).await;
+    }
+    sources
 }
 
 fn parse_caption_items_impl(items: Vec<Value>) -> Vec<CaptionSource> {
@@ -1415,10 +1668,32 @@ fn parse_caption_items_impl(items: Vec<Value>) -> Vec<CaptionSource> {
                     })
             })
             .unwrap_or_default();
+        // baseUrl が空・許可外のトラックは一覧にも取得にも出さない
+        let base_url = jstr(&item, "baseUrl");
+        if base_url.is_empty()
+            || !url_allowed(&base_url, &["youtube.com", "googlevideo.com"])
+        {
+            continue;
+        }
         let mut name = lang_display_name(&lang, &fallback);
         if auto {
             name = format!("{name}（自動生成）");
         }
+        // 同言語・同種別が複数ある場合、手動は vssId ".<lang>" の
+        // 本来トラックを、自動は "a.<lang>" を優先する。
+        let vss = jstr(&item, "vssId");
+        let vss_rank = if !auto && vss == format!(".{lang}") {
+            0
+        } else if !auto && vss.starts_with('.') {
+            1
+        } else if auto && vss == format!("a.{lang}") {
+            0
+        } else if vss.is_empty() {
+            2
+        } else {
+            3
+        };
+        let quality = (vss_rank, if jbool(&item, "isTranslatable") { 0 } else { 1 });
         sources.push(CaptionSource {
             track: CaptionTrack {
                 id: format!("{}:{lang}", if auto { "auto" } else { "manual" }),
@@ -1426,11 +1701,14 @@ fn parse_caption_items_impl(items: Vec<Value>) -> Vec<CaptionSource> {
                 lang,
                 auto,
             },
-            base_url: jstr(&item, "baseUrl"),
+            base_url,
+            quality,
         });
     }
-    // 日本語手動 > 日本語自動 > 英語手動 > 英語自動 > 他言語手動 > 他言語自動
-    fn caption_rank(s: &CaptionSource) -> (u8, String) {
+    // 日本語手動 > 日本語自動 > 英語手動 > 英語自動 > 他言語手動 > 他言語自動。
+    // 同グループ内では言語コードが素のもの（ja / en）を地域付きより優先し、
+    // 同一IDの重複は品質順位の良い方を残す。
+    fn caption_rank(s: &CaptionSource) -> (u8, u8, (u8, u8), String) {
         let lang = s.track.lang.as_str();
         let group = match (lang.starts_with("ja"), lang.starts_with("en"), s.track.auto) {
             (true, _, false) => 0,
@@ -1440,7 +1718,14 @@ fn parse_caption_items_impl(items: Vec<Value>) -> Vec<CaptionSource> {
             (_, _, false) => 4,
             (_, _, true) => 5,
         };
-        (group, s.track.name.clone())
+        let variant = if !lang.contains('-') {
+            0
+        } else if matches!(lang, "ja-JP" | "en-US" | "en-GB") || lang.ends_with("-orig") {
+            1
+        } else {
+            2
+        };
+        (group, variant, s.quality, s.track.name.clone())
     }
     sources.sort_by(|a, b| caption_rank(a).cmp(&caption_rank(b)));
     let mut seen = HashSet::new();
@@ -1502,17 +1787,42 @@ fn parse_json3_captions(data: &Value) -> Vec<LyricLine> {
     lines
 }
 
+/// 字幕トラックの選択。指定IDが無ければ同言語（基本言語一致）の
+/// 手動トラックを優先して代替する（言語コード表記が変わった場合等）。
+fn select_caption_sources<'a>(
+    sources: &'a [CaptionSource],
+    track_id: Option<&str>,
+) -> Vec<&'a CaptionSource> {
+    let Some(id) = track_id else {
+        return sources.iter().collect();
+    };
+    let exact: Vec<&CaptionSource> =
+        sources.iter().filter(|s| s.track.id == id).collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let Some((_kind, lang)) = id.split_once(':') else {
+        return Vec::new();
+    };
+    let base = lang.split('-').next().unwrap_or(lang);
+    let mut same_lang: Vec<&CaptionSource> = sources
+        .iter()
+        .filter(|s| s.track.lang.split('-').next().unwrap_or(&s.track.lang) == base)
+        .collect();
+    // 手動を自動より優先（元の優先順は保つ）
+    same_lang.sort_by_key(|s| s.track.auto);
+    same_lang
+}
+
 async fn fetch_captions(ctx: &Ctx, track_id: Option<&str>) -> Option<LyricsResult> {
     let video_id = ctx.video_id.as_deref()?;
     let sources = caption_sources(video_id).await;
     if sources.is_empty() {
         return None;
     }
-    // sources は言語優先順にソート済み。指定時はそのトラックだけ。
-    let ordered: Vec<&CaptionSource> = match track_id {
-        Some(id) => sources.iter().filter(|s| s.track.id == id).collect(),
-        None => sources.iter().collect(),
-    };
+    // sources は言語優先順にソート済み。指定時はそのトラック
+    // （無ければ同言語の手動トラックで代替）。
+    let ordered = select_caption_sources(&sources, track_id);
     for source in ordered {
         if source.base_url.is_empty()
             || !url_allowed(&source.base_url, &["youtube.com", "googlevideo.com"])
@@ -1553,6 +1863,9 @@ async fn fetch_captions_auto(ctx: Ctx) -> Option<LyricsResult> {
 // ===== lyrics.ovh =====
 
 async fn fetch_lyrics_ovh(ctx: Ctx) -> Option<LyricsResult> {
+    // 歌手・曲名の完全指定で引くAPIで、応答に曲メタデータが無く
+    // 候補検証はできない。指定自体が match_ok 相当の条件になるため、
+    // 歌手・曲名の両方が無い場合は引かない。
     if ctx.artist.is_empty() || ctx.track.is_empty() {
         return None;
     }
@@ -1660,11 +1973,8 @@ async fn fetch_azlyrics(ctx: Ctx) -> Option<LyricsResult> {
             continue;
         }
         let anchor = strip_tags(&cap[2]);
-        let anchor = anchor.trim();
-        let score = similarity(&ctx.track, anchor)
-            .max(similarity(&ctx.query_artist_track(), anchor))
-            .max(similarity(&ctx.query_track_artist(), anchor));
-        if score >= 0.4 {
+        // アンカーは "Artist - Title" 形式。空アンカー・緩い一致は不採用。
+        if let Some(score) = anchor_match_score(&ctx, anchor.trim(), false) {
             candidates.push((score, url));
         }
     }
@@ -1709,20 +2019,18 @@ async fn fetch_kugou(ctx: Ctx) -> Option<LyricsResult> {
     let cand = http_json(&cand_url, &[]).await?;
     let mut candidates: Vec<Value> = jarr(&cand, "candidates").to_vec();
     candidates.retain(|c| {
-        // song フィールドは "曲名 歌手名" 形式のことがある
-        let song = jstr(c, "song");
-        let singer = jstr(c, "singer");
-        match_ok(&ctx, &song, &singer)
-            || similarity(&ctx.track, &song) >= 0.55
-            || similarity(&query, &song) >= 0.6
+        // song フィールドは "曲名 歌手名" 連結形式のことがある
+        // （match_ok_dur が分割・連結の両方を試す）。時間差25秒超も棄却。
+        match_ok_dur(
+            &ctx,
+            &jstr(c, "song"),
+            &jstr(c, "singer"),
+            Some(jf64(c, "duration") / 1000.0),
+        )
     });
     sort_by_score_desc(&mut candidates, |c| {
         let song = jstr(c, "song");
-        let diff = if ctx.duration > 0.0 && jf64(c, "duration") > 0.0 {
-            (jf64(c, "duration") / 1000.0 - ctx.duration).abs()
-        } else {
-            0.0
-        };
+        let diff = duration_diff(&ctx, Some(jf64(c, "duration") / 1000.0)).unwrap_or(0.0);
         similarity(&ctx.track, &song) * 50.0 + similarity(&query, &song) * 30.0
             - diff.min(60.0) * 1.5
     });
@@ -1849,6 +2157,7 @@ fn parse_kuwo_search(raw: &str) -> Vec<Value> {
             "SONGNAME": name,
             "ARTIST": field(chunk, "ARTIST"),
             "MUSICRID": field(chunk, "MUSICRID"),
+            "DURATION": field(chunk, "DURATION"),
         }));
         if songs.len() >= 10 {
             break;
@@ -1868,7 +2177,14 @@ async fn fetch_kuwo(ctx: Ctx) -> Option<LyricsResult> {
     )
     .await?;
     let mut songs = parse_kuwo_search(&raw);
-    songs.retain(|s| match_ok(&ctx, &jstr(s, "SONGNAME"), &jstr(s, "ARTIST")));
+    songs.retain(|s| {
+        match_ok_dur(
+            &ctx,
+            &jstr(s, "SONGNAME"),
+            &jstr(s, "ARTIST"),
+            Some(jf64(s, "DURATION")),
+        )
+    });
     if songs.is_empty() {
         return None;
     }
@@ -1980,7 +2296,6 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
                     .fold(0.0f64, f64::max);
                 (best_sim, song)
             })
-            .filter(|(sim, _)| *sim >= 0.5)
             .collect();
         songs.sort_by(|a, b| cmp_f64(b.0, a.0));
         for (title_sim, song) in songs {
@@ -1998,15 +2313,29 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
                 })
                 .filter(|n| !n.is_empty())
                 .collect();
-            let artist_ok = ctx.artist.is_empty()
-                || artist_names.is_empty()
-                || title_sim >= 0.9
-                || artist_names
-                    .iter()
-                    .any(|n| similarity(&ctx.artist, n) >= 0.3);
-            if !artist_ok {
+            // 名前（別名含む）×歌手のどれかの組が match_ok 相当を通ること。
+            // lengthSeconds が分かれば時間差25秒超も棄却する。
+            let mut names = vec![jstr(song, "name")];
+            for n in jarr(song, "names") {
+                names.push(jstr(n, "value"));
+            }
+            let cand_duration = Some(jf64(song, "lengthSeconds"));
+            let passes = names.iter().any(|name| {
+                if artist_names.is_empty() {
+                    match_ok_dur(&ctx, name, "", cand_duration)
+                } else {
+                    artist_names
+                        .iter()
+                        .any(|a| match_ok_dur(&ctx, name, a, cand_duration))
+                }
+            });
+            if !passes {
                 continue;
             }
+            let artist_sim = artist_names
+                .iter()
+                .map(|n| similarity(&ctx.artist, n))
+                .fold(0.0f64, f64::max);
             let mut lyrics: Vec<&Value> = jarr(song, "lyrics").iter().collect();
             lyrics.sort_by_key(|ly| {
                 (
@@ -2028,7 +2357,7 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
             for lyric in lyrics {
                 let is_original = jstr(lyric, "translationType") == "Original";
                 // 英訳等の翻訳歌詞は、曲名がほぼ一致し歌手も合うときだけ
-                if !is_original && !(title_sim >= 0.85 && artist_ok) {
+                if !is_original && !(title_sim >= 0.85 && artist_sim >= 0.6) {
                     continue;
                 }
                 if let Some(result) =
@@ -2042,12 +2371,14 @@ async fn fetch_vocadb(ctx: Ctx) -> Option<LyricsResult> {
     None
 }
 
-/// 検索結果リンク（href, アンカーテキスト）を曲名類似度で検証して上位を返す。
+/// 検索結果リンク（href, アンカーテキスト）を match_ok 相当で検証して
+/// 上位を返す。空アンカーはURLスラッグで代用せず不採用。
 fn validated_links(
     page: &str,
     link_re: &Regex,
     ctx: &Ctx,
     href_prefix: &str,
+    query_included_artist: bool,
 ) -> Vec<String> {
     let mut candidates: Vec<(f64, String)> = Vec::new();
     let mut seen = HashSet::new();
@@ -2057,17 +2388,7 @@ fn validated_links(
             continue;
         }
         let anchor = strip_tags(cap.get(2).map(|m| m.as_str()).unwrap_or(""));
-        let anchor = anchor.trim();
-        // アンカーが空（画像リンク等）の場合はURLスラッグで代用
-        let target = if anchor.is_empty() {
-            href.replace(['/', '-', '_'], " ")
-        } else {
-            anchor.to_string()
-        };
-        let score = similarity(&ctx.track, &target)
-            .max(similarity(&ctx.query_artist_track(), &target))
-            .max(similarity(&ctx.query_track_artist(), &target));
-        if score >= 0.4 {
+        if let Some(score) = anchor_match_score(ctx, anchor.trim(), query_included_artist) {
             candidates.push((score, format!("{href_prefix}{href}")));
         }
     }
@@ -2104,7 +2425,7 @@ async fn fetch_utanet(ctx: Ctx) -> Option<LyricsResult> {
     let body =
         BODY.get_or_init(|| Regex::new(r#"(?s)<div[^>]*id="kashi_area"[^>]*>"#).unwrap());
     // 検証を通った上位3件まで（無制限に開かない）
-    for url in validated_links(&page, link, &ctx, "https://www.uta-net.com") {
+    for url in validated_links(&page, link, &ctx, "https://www.uta-net.com", false) {
         let Some(song_page) =
             http_get_enc(&url, &[], Some(encoding_rs::SHIFT_JIS)).await
         else {
@@ -2143,7 +2464,7 @@ async fn fetch_jlyric(ctx: Ctx) -> Option<LyricsResult> {
     let body = BODY.get_or_init(|| {
         Regex::new(r#"(?s)<p[^>]*(?:id|class)="Lyric"[^>]*>"#).unwrap()
     });
-    for url in validated_links(&page, link, &ctx, "") {
+    for url in validated_links(&page, link, &ctx, "", true) {
         let Some(song_page) = http_get_enc(&url, &[], Some(encoding_rs::EUC_JP)).await else {
             continue;
         };
@@ -2204,14 +2525,8 @@ async fn fetch_petitlyrics(ctx: Ctx) -> Option<LyricsResult> {
             continue;
         }
         let anchor = strip_tags(&cap[2]);
-        let anchor = anchor.trim();
-        let score = if anchor.is_empty() {
-            0.5
-        } else {
-            similarity(&ctx.track, anchor)
-                .max(similarity(&ctx.query_artist_track(), anchor))
-        };
-        if score >= 0.4 {
+        // 検索は曲名＋歌手。空アンカーは不採用、閾値は match_ok 相当。
+        if let Some(score) = anchor_match_score(&ctx, anchor.trim(), true) {
             candidates.push((score, id));
         }
     }
@@ -2288,12 +2603,12 @@ async fn fetch_vagalume(ctx: Ctx) -> Option<LyricsResult> {
         .pointer("/art/name")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if !art_name.is_empty() && similarity(&ctx.artist, art_name) < 0.3 {
+    if art_name.is_empty() {
         return None;
     }
     for mus in jarr(&data, "mus") {
         let name = jstr(mus, "name");
-        if !name.is_empty() && similarity(&ctx.track, &name) < 0.5 {
+        if name.is_empty() || !match_ok(&ctx, &name, art_name) {
             continue;
         }
         if let Some(result) = plain_result(&jstr(mus, "text"), &ctx.track, &ctx.artist, "Vagalume")
@@ -2322,7 +2637,7 @@ async fn fetch_letras(ctx: Ctx) -> Option<LyricsResult> {
     let body = BODY.get_or_init(|| {
         Regex::new(r#"(?s)<div[^>]*class="[^"]*lyric-original[^"]*"[^>]*>"#).unwrap()
     });
-    for url in validated_links(&page, link, &ctx, "") {
+    for url in validated_links(&page, link, &ctx, "", true) {
         if url.contains("/busca") {
             continue;
         }
@@ -2421,19 +2736,33 @@ fn providers() -> Vec<(&'static str, &'static str, ProviderFn)> {
     ]
 }
 
-/// 結果の品質スコア。同期歌詞 > プレーン、他言語字幕はプレーン以下に落とす。
+/// 日本語・英語以外の字幕か（翻訳字幕の可能性が高く歌詞として弱い）。
+fn is_other_lang_caption(r: &LyricsResult) -> bool {
+    r.provider == "YouTube字幕"
+        && !r.artist.contains("日本語")
+        && !r.artist.contains("英語")
+}
+
+/// 段階取得を打ち切ってよい同期歌詞か。他言語字幕だけでは打ち切らず、
+/// プレーン歌詞を探しに第2段階へ進む。
+fn is_good_synced(r: &LyricsResult) -> bool {
+    !r.lines.is_empty() && !is_other_lang_caption(r)
+}
+
+/// 結果の品質スコア。カテゴリ順位が必ず効くよう段差を大きく取る:
+/// 同期歌詞(100) > プレーン(50) > 他言語字幕(40) > 概要欄(10)。
+/// 同カテゴリ内ではプロバイダ優先度、次に行数で比べる。
 fn result_score(priority: usize, r: &LyricsResult) -> f64 {
-    let mut score = priority as f64 + r.lines.len().min(60) as f64 * 0.1;
-    if !r.lines.is_empty() {
-        score += 100.0;
-        if r.provider == "YouTube字幕"
-            && !r.artist.contains("日本語")
-            && !r.artist.contains("英語")
-        {
-            score -= 90.0;
-        }
-    }
-    score
+    let base = if is_good_synced(r) {
+        100.0
+    } else if r.provider == "YouTube概要欄" {
+        10.0
+    } else if is_other_lang_caption(r) {
+        40.0
+    } else {
+        50.0
+    };
+    base + priority as f64 * 0.1 + r.lines.len().min(60) as f64 * 0.01
 }
 
 /// 段階取得：まず同期歌詞が取れやすい上位ソース（＋ローカルの概要欄）だけに
@@ -2453,15 +2782,22 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
     let overall_deadline = started + Duration::from_secs(18);
     let mut results: Vec<(usize, LyricsResult)> = Vec::new();
 
+    // 優先度は providers() の並び順そのもの。段階分けで付け直すと
+    // 概要欄が第2段階のプレーンより上位になる等の不整合が出るため、
+    // 元の順位を持ち回る。
     let list = providers();
     let total = list.len();
+    let indexed: Vec<(usize, &'static str, &'static str, ProviderFn)> = list
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, name, func))| (total - index, id, name, func))
+        .collect();
     let (tier1, tier2): (Vec<_>, Vec<_>) =
-        list.into_iter().partition(|(id, _, _)| TIER1.contains(id));
+        indexed.into_iter().partition(|(_, id, _, _)| TIER1.contains(id));
 
     // --- 第1段階 ---
     let mut set = tokio::task::JoinSet::new();
-    for (index, (_id, _name, func)) in tier1.into_iter().enumerate() {
-        let priority = total - index;
+    for (priority, _id, _name, func) in tier1 {
         let ctx = ctx.clone();
         set.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(12), func(ctx))
@@ -2485,7 +2821,7 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
         }
         match tokio::time::timeout(wait, set.join_next()).await {
             Ok(Some(Ok((priority, Some(result))))) => {
-                if !result.lines.is_empty() && first_synced_at.is_none() {
+                if is_good_synced(&result) && first_synced_at.is_none() {
                     first_synced_at = Some(Instant::now());
                 }
                 results.push((priority, result));
@@ -2495,8 +2831,9 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
         }
     }
     set.abort_all();
-    // 同期歌詞が取れていれば残りには送らない
-    if results.iter().any(|(_, r)| !r.lines.is_empty()) {
+    // 良い同期歌詞が取れていれば残りには送らない。
+    // 他言語字幕・概要欄・プレーンだけなら第2段階で上位を探す。
+    if results.iter().any(|(_, r)| is_good_synced(r)) {
         return results
             .into_iter()
             .max_by(|(pa, a), (pb, b)| cmp_f64(result_score(*pa, a), result_score(*pb, b)))
@@ -2517,8 +2854,7 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
         Some(tier2_started)
     };
     let mut set = tokio::task::JoinSet::new();
-    for (index, (_id, _name, func)) in tier2.into_iter().enumerate() {
-        let priority = total - TIER1.len() - index;
+    for (priority, _id, _name, func) in tier2 {
         let ctx = ctx.clone();
         set.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(12), func(ctx))
@@ -2543,7 +2879,7 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
         }
         match tokio::time::timeout(wait, set.join_next()).await {
             Ok(Some(Ok((priority, Some(result))))) => {
-                if !result.lines.is_empty() {
+                if is_good_synced(&result) {
                     if first_synced_at.is_none() {
                         first_synced_at = Some(Instant::now());
                     }
@@ -2569,7 +2905,8 @@ async fn fetch_all(ctx: &Ctx) -> Option<LyricsResult> {
 /// "kugou" / "qq" / "kuwo" / "captions-auto" / "genius" / "vocadb" /
 /// "utanet" / "jlyric" / "petitlyrics" / "lyricsovh" / "azlyrics" /
 /// "vagalume" / "letras" / "description"）、または字幕指定
-/// "captions:<manual:ja 等>"。指定ソースで取れなければ全ソースに切り替える。
+/// "captions:<manual:ja 等>"。指定ソースで取れなければ他ソースへは
+/// 切り替えず結果なしを返す。不明な指定も結果なし。
 pub async fn fetch_lyrics(track: &TrackInput, source: &str) -> Option<LyricsResult> {
     let ctx = Ctx::from_input(track);
     if ctx.track.is_empty() && ctx.title.is_empty() {
@@ -2664,6 +3001,11 @@ mod tests {
         assert_eq!(clean_title("Song (Official Music Video)"), "Song");
         assert_eq!(clean_title("Don't Stop - Official MV"), "Don't Stop");
         assert_eq!(clean_title("曲名【Official Video】"), "曲名");
+        // with は曲名の一部なので消さない / feat は消す / 語中は壊さない
+        assert_eq!(clean_title("Stay With Me"), "Stay With Me");
+        assert_eq!(clean_title("Song feat. Someone"), "Song");
+        assert_eq!(clean_title("Song (feat. Someone)"), "Song");
+        assert_eq!(clean_title("Defeat Me"), "Defeat Me");
     }
 
     #[test]
@@ -2717,5 +3059,148 @@ mod tests {
         assert!(match_ok(&ctx, "夜に駆ける", "よあそび")); // 曲名一致なら歌手表記違いOK
         assert!(!match_ok(&ctx, "夜に駆ける2", "別人")); // 中程度+歌手不一致
         assert!(!match_ok(&ctx, "全然違う曲", "YOASOBI")); // 同じ歌手の別曲
+    }
+
+    fn ctx_of(title: &str, artist: &str, track: &str, duration: f64) -> Ctx {
+        Ctx {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            track: track.to_string(),
+            duration,
+            video_id: None,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn tensei_ringo_premise() {
+        // 転生林檎（ピノキオピー）: 曲名完全一致なら歌手のローマ字表記でも通る
+        let ctx = ctx_of("転生林檎", "ピノキオピー", "転生林檎", 214.0);
+        assert!(match_ok_dur(&ctx, "転生林檎", "PinocchioP", Some(212.0)));
+        assert!(match_ok_dur(&ctx, "転生林檎", "ピノキオピー", Some(214.0)));
+        assert!(match_ok(&ctx, "転生林檎", "PinocchioP"));
+        // 歌手極端不一致＋時間差大は棄却、25秒超は歌手一致でも棄却
+        assert!(!match_ok_dur(&ctx, "転生林檎", "別人バンド", Some(240.0)));
+        assert!(!match_ok_dur(&ctx, "転生林檎", "ピノキオピー", Some(245.0)));
+        // タイトル分割（歌手が分かっていても）
+        let (artist, track) = lyrics_meta("ピノキオピー - 転生林檎", "ピノキオピー", "");
+        assert_eq!(artist, "ピノキオピー");
+        assert_eq!(track, "転生林檎");
+        let (_, track2) = lyrics_meta("転生林檎 - ピノキオピー", "ピノキオピー", "");
+        assert_eq!(track2, "転生林檎");
+    }
+
+    #[test]
+    fn match_split_and_short_title() {
+        // 歌手があっても「歌手 - 曲名」分割を両側で試す
+        let ctx = ctx_of("YOASOBI - 夜に駆ける", "YOASOBI", "YOASOBI - 夜に駆ける", 0.0);
+        assert!(match_ok(&ctx, "夜に駆ける", "YOASOBI"));
+        let ctx2 = ctx_of("夜に駆ける", "YOASOBI", "夜に駆ける", 0.0);
+        assert!(match_ok(&ctx2, "YOASOBI - 夜に駆ける", ""));
+        assert!(match_ok(&ctx2, "夜に駆ける - YOASOBI", ""));
+        // 短い曲名は歌手一致時に版違い接尾辞を許すが、別曲は許さない
+        let short = ctx_of("愛", "歌手A", "愛", 0.0);
+        assert!(match_ok(&short, "愛 Live", "歌手A"));
+        assert!(!match_ok(&short, "愛 Live", "別人B"));
+        assert!(!match_ok(&short, "愛のうた", "歌手A"));
+    }
+
+    #[test]
+    fn anchor_validation() {
+        let ctx = ctx_of("夜に駆ける", "YOASOBI", "夜に駆ける", 0.0);
+        assert!(anchor_match_score(&ctx, "", true).is_none()); // 空アンカー不採用
+        assert!(anchor_match_score(&ctx, "   ", false).is_none());
+        assert!(anchor_match_score(&ctx, "夜に駆ける", false).is_some());
+        assert!(anchor_match_score(&ctx, "YOASOBI - 夜に駆ける", false).is_some());
+        assert!(anchor_match_score(&ctx, "全然違う曲", true).is_none());
+        assert!(anchor_match_score(&ctx, "夜に駆けるっぽい何か", false).is_none());
+    }
+
+    #[test]
+    fn lrclib_plain_survives_synced_timing() {
+        let ctx = ctx_of("転生林檎", "ピノキオピー", "転生林檎", 214.0);
+        let plain = "あ".repeat(80);
+        let cand = serde_json::json!({
+            "trackName": "転生林檎", "artistName": "PinocchioP",
+            "duration": 236.0, // 22秒差: 同期は捨てるがプレーンは採用
+            "syncedLyrics": "[00:01.00]a\n[00:02.00]b\n[00:03.00]c\n[00:04.00]d",
+            "plainLyrics": plain,
+        });
+        let result = lrclib_candidate_result(&ctx, &cand).unwrap();
+        assert!(result.lines.is_empty());
+        assert!(!result.plain.is_empty());
+        // 25秒超はプレーンでも棄却
+        let mut far = cand.clone();
+        far["duration"] = serde_json::json!(245.0);
+        assert!(lrclib_candidate_result(&ctx, &far).is_none());
+        // 同期だけ＋時間差大は不採用（次の候補へ回すため）
+        let mut synced_only = cand.clone();
+        synced_only["plainLyrics"] = serde_json::json!("");
+        assert!(lrclib_candidate_result(&ctx, &synced_only).is_none());
+    }
+
+    #[test]
+    fn result_score_categories() {
+        let mk = |provider: &str, artist: &str, lines: usize| LyricsResult {
+            lines: (0..lines)
+                .map(|i| LyricLine { time: i as f64, text: "x".to_string() })
+                .collect(),
+            plain: "x".to_string(),
+            track: "t".to_string(),
+            artist: artist.to_string(),
+            provider: provider.to_string(),
+        };
+        let plain = mk("Genius", "a", 0);
+        let other_caption = mk("YouTube字幕", "YouTube字幕（韓国語）", 60);
+        let ja_caption = mk("YouTube字幕", "YouTube字幕（日本語）", 10);
+        let description = mk("YouTube概要欄", "概要欄", 0);
+        // 他言語字幕はプレーンより下、概要欄は最下位
+        assert!(result_score(17, &other_caption) < result_score(1, &plain));
+        assert!(result_score(17, &description) < result_score(1, &plain));
+        assert!(result_score(17, &description) < result_score(1, &other_caption));
+        // 日本語字幕の同期はプレーンより上
+        assert!(result_score(1, &ja_caption) > result_score(17, &plain));
+        assert!(is_good_synced(&ja_caption));
+        assert!(!is_good_synced(&other_caption));
+    }
+
+    #[test]
+    fn internal_host_detection() {
+        for host in [
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
+            "169.254.1.1", "100.64.0.1", "0.0.0.0", "[::1]",
+            "[fe80::1]", "[fd00::1]", "[::ffff:127.0.0.1]",
+            "localhost", "foo.localhost", "nas.local", "metadata.google.internal",
+            "intranet", "",
+        ] {
+            assert!(host_is_internal(host), "{host}");
+        }
+        for host in ["genius.com", "www.youtube.com", "8.8.8.8", "[2606:4700:4700::1111]"] {
+            assert!(!host_is_internal(host), "{host}");
+        }
+        assert!(!url_allowed("https://127.0.0.1/x", &["127.0.0.1"]));
+    }
+
+    #[test]
+    fn caption_parse_and_select() {
+        let items = vec![
+            // baseUrl 空は除外
+            serde_json::json!({"languageCode":"ja","kind":"","baseUrl":"","vssId":".ja"}),
+            // 同一ID重複: vssId ".ja" の本来トラックを優先
+            serde_json::json!({"languageCode":"ja","kind":"","baseUrl":"https://www.youtube.com/api/timedtext?v=1","vssId":"x.ja"}),
+            serde_json::json!({"languageCode":"ja","kind":"","baseUrl":"https://www.youtube.com/api/timedtext?v=2","vssId":".ja"}),
+            serde_json::json!({"languageCode":"ja","kind":"asr","baseUrl":"https://www.youtube.com/api/timedtext?v=3","vssId":"a.ja"}),
+            serde_json::json!({"languageCode":"en","kind":"","baseUrl":"https://www.youtube.com/api/timedtext?v=4","vssId":".en"}),
+        ];
+        let sources = parse_caption_items_impl(items);
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].track.id, "manual:ja");
+        assert!(sources[0].base_url.contains("v=2"));
+        // 指定IDが無ければ同言語の手動トラックで代替
+        let selected = select_caption_sources(&sources, Some("manual:ja-JP"));
+        assert_eq!(selected[0].track.id, "manual:ja");
+        let selected_auto = select_caption_sources(&sources, Some("auto:en-orig"));
+        assert_eq!(selected_auto[0].track.id, "manual:en");
+        assert!(select_caption_sources(&sources, Some("manual:ko")).is_empty());
     }
 }

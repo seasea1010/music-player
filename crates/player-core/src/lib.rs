@@ -281,16 +281,22 @@ impl TtlCache {
     pub fn put(&self, key: String, value: Value) {
         let mut map = lock(&self.map);
         if map.len() >= self.max && !map.contains_key(&key) {
-            // 一番古いものを1つ落とす
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
+            // 上限到達時は古い順にまとめて落とす（翻訳キャッシュの
+            // ように上限が大きいものでは、1件ごとの全走査を避ける）
+            let evict = (self.max / 8).max(1);
+            let mut by_age: Vec<(std::time::Instant, String)> =
+                map.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
+            by_age.sort_by_key(|(at, _)| *at);
+            for (_, old) in by_age.into_iter().take(evict) {
+                map.remove(&old);
             }
         }
         map.insert(key, (std::time::Instant::now(), value));
+    }
+    /// 1件だけ明示的に消す（失効したストリームURLの破棄など）。
+    /// 空文字を入れて「消えたことにする」と TTL 判定が紛れるため。
+    pub fn remove(&self, key: &str) {
+        lock(&self.map).remove(key);
     }
 }
 
@@ -372,12 +378,28 @@ impl Default for KeyLocks {
 pub struct AppState {
     pub config: AppConfig,
     pub http: reqwest::Client,
+    /// ストリーム中継専用クライアント。一般用と分ける理由:
+    /// - gzip/brotli 解凍を切る（解凍後ボディに圧縮時の
+    ///   Content-Length / Content-Range を付け直す不整合を防ぐ）
+    /// - リダイレクト先を googlevideo 等の許可ホストに限定する
+    /// - 全体タイムアウトを付けない（長時間曲。接続だけ上限あり）
+    pub stream_http: reqwest::Client,
     /// prepare（ダウンロード）の同時実行上限
     pub prepare_semaphore: Arc<tokio::sync::Semaphore>,
     /// yt-dlp 起動全般（検索・候補・解決・prepare）の同時実行上限
     pub ytdlp_semaphore: Arc<tokio::sync::Semaphore>,
     /// 歌詞取得の同時実行上限
     pub lyrics_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 翻訳（外部API）の同時実行上限
+    pub translate_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 字幕一覧取得の同時実行上限
+    pub captions_semaphore: Arc<tokio::sync::Semaphore>,
+    /// ストリーム再生時の裏ダウンロード task の上限
+    /// （実行中＋待機中。Range 連打で spawn が積み上がらないように）
+    pub background_prepare_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 裏ダウンロードが既に走っている video_id 集合（spawn 前の合流判定）
+    pub background_prepare_inflight:
+        std::sync::Mutex<std::collections::HashSet<String>>,
     /// 同一キー処理の合流用ロック表（prepare / 検索 / 歌詞 / 解決）
     pub key_locks: KeyLocks,
     /// 状態ファイル保存の直列化
@@ -388,28 +410,116 @@ pub struct AppState {
     pub search_cache: TtlCache,
     pub lyrics_cache: TtlCache,
     pub sponsor_cache: TtlCache,
-    /// ストリーム直URLのキャッシュ（video_id -> URL、30分）
+    /// ストリーム直URLのキャッシュ（video_id -> URL、30分）。
+    /// 取得失敗のネガティブキャッシュ（`{"neg":true}`、短TTL）も入る。
     pub stream_cache: TtlCache,
+    /// 翻訳専用キャッシュ。歌詞キャッシュ（100件）を翻訳行で
+    /// 追い出さないよう、大きめに分ける。失敗も短TTLで保持する。
+    pub translate_cache: TtlCache,
+    /// 字幕トラック一覧のキャッシュ（video_id -> 一覧）
+    pub captions_cache: TtlCache,
+    /// 裏ダウンロード失敗のネガティブキャッシュ。
+    /// 失敗した曲へ Range が来るたび yt-dlp を再実行する連鎖を止める。
+    /// 明示的な /api/prepare はこのキャッシュを見ない（再試行できる）。
+    pub prepare_negative_cache: TtlCache,
     /// 起動ごとに生成するランダムトークン。
     /// HTML配信時にフロントへ埋め込み、API／メディア要求で
     /// ヘッダ（またはメディア・beacon用のクエリ）照合する。
-    /// Origin無しで叩けるローカルの他プロセス／curl対策。
+    ///
+    /// 脅威モデル（正直に）: これはローカルの他プロセスに対する
+    /// 認証ではない。同一マシン上の任意のプロセス／ユーザーは
+    /// Host ヘッダを付けて `/` を取得すればトークンを読めてしまう
+    /// （HTMLに埋め込む以上、原理的にそうなる）。実際に防げるのは
+    /// 外部Webサイトからの CSRF / DNSリバインディング（Host・Origin・
+    /// Sec-Fetch-Site 検証と組み合わせ、トークンは同一オリジン制限で
+    /// 外部サイトからは読めない）と、トークンを知らずに盲目的に
+    /// ローカルポートを叩くリクエストまで。本当にローカル他プロセスと
+    /// 分離したいなら Tauri IPC 化や OS の権限付きソケットが要るが、
+    /// それはシェル側の担当で本クレートの範囲外。
     pub api_token: String,
 }
 
-/// リダイレクト先が内部アドレス（ループバック／プライベート／
-/// リンクローカル）なら追わない。Invidious 等の第三者サーバー経由で
-/// LAN 内へリクエストを飛ばされる SSRF を防ぐ。
+/// 一般用クライアントのリダイレクト方針。
+/// https へのみ追い（ダウングレード禁止）、userinfo 付き・内部
+/// アドレス（ループバック／プライベート／リンクローカル等）・
+/// 元URLと違う非標準ポートへのリダイレクトは追わない。
+/// Invidious 等の第三者サーバー経由で LAN 内へリクエストを
+/// 飛ばされる SSRF を防ぐ。ホスト名が公開でも DNS で内部IPへ
+/// 化けるケースは [`PublicOnlyResolver`] が接続時に弾く。
 fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("リダイレクトが多すぎます");
         }
-        match attempt.url().host_str() {
-            Some(host) if !ytdlp::is_private_host(host) => attempt.follow(),
-            _ => attempt.error("内部アドレスへのリダイレクトは許可しません"),
+        let url = attempt.url();
+        let previous = attempt.previous().last();
+        let port_ok = match url.port() {
+            None | Some(443) => true,
+            // 元がカスタムポートのインスタンスなら、同一ホスト・
+            // 同一ポートへのリダイレクトだけ許可
+            Some(p) => {
+                previous.map(|u| u.port()) == Some(Some(p))
+                    && previous.and_then(|u| u.host_str()) == url.host_str()
+            }
+        };
+        let ok = url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && port_ok
+            && url
+                .host_str()
+                .map(|host| !ytdlp::is_private_host(host))
+                .unwrap_or(false);
+        if ok {
+            attempt.follow()
+        } else {
+            attempt.error("許可されていないリダイレクト先です")
         }
     })
+}
+
+/// ストリーム中継用リダイレクト方針。直URLと同じ許可ホスト
+/// （googlevideo 等）・https・userinfo無し・標準ポートだけ追う。
+fn stream_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("リダイレクトが多すぎます");
+        }
+        if ytdlp::validate_stream_url(attempt.url().as_str()).is_ok() {
+            attempt.follow()
+        } else {
+            attempt.error("許可されていないストリームのリダイレクト先です")
+        }
+    })
+}
+
+/// DNS 解決結果から内部IPを除くリゾルバ。
+/// ホスト名チェックだけでは「公開ホスト名が DNS で 192.168.x.x 等へ
+/// 化ける」リバインディングを防げないため、実際に接続するIPの
+/// 段階でも非グローバルアドレスを落とす。全部落ちたら解決失敗。
+///
+/// 例外: 198.18.0.0/15（ベンチマーク用）は fake-IP 方式の
+/// ローカルプロキシが公開ドメインへ割り当てることがあるため、
+/// 解決結果としては通す（リテラルURLのホストとしては別途弾く）。
+/// この範囲が実LANとして使われている環境では、その分だけ
+/// 守りが薄くなる点は承知のトレードオフ。
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await?
+                    .filter(|addr| ytdlp::is_public_ip_for_dns(addr.ip()))
+                    .collect();
+            if addrs.is_empty() {
+                return Err("内部アドレスへ解決されるホストは許可しません".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 impl AppState {
@@ -425,14 +535,36 @@ impl AppState {
             .gzip(true)
             .brotli(true)
             .redirect(redirect_policy())
+            .dns_resolver(Arc::new(PublicOnlyResolver))
             .build()
             .expect("HTTPクライアントを構築できませんでした");
+        // ストリーム中継専用: 解凍しない・全体タイムアウト無し
+        // （長時間曲。1リクエスト側で上限を付ける）・許可ホスト限定
+        let stream_http = reqwest::Client::builder()
+            .user_agent(ytdlp::BROWSER_UA)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .tcp_keepalive(std::time::Duration::from_secs(60))
+            .gzip(false)
+            .brotli(false)
+            .redirect(stream_redirect_policy())
+            .dns_resolver(Arc::new(PublicOnlyResolver))
+            .build()
+            .expect("ストリーム用HTTPクライアントを構築できませんでした");
         Arc::new(Self {
             config,
             http,
+            stream_http,
             prepare_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
             ytdlp_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             lyrics_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            translate_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            captions_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            background_prepare_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
+            background_prepare_inflight: std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            ),
             key_locks: KeyLocks::new(),
             state_lock: tokio::sync::Mutex::new(()),
             version_cache: std::sync::Mutex::new(None),
@@ -440,6 +572,9 @@ impl AppState {
             lyrics_cache: TtlCache::new(100),
             sponsor_cache: TtlCache::new(200),
             stream_cache: TtlCache::new(100),
+            translate_cache: TtlCache::new(2000),
+            captions_cache: TtlCache::new(200),
+            prepare_negative_cache: TtlCache::new(200),
             // uuid v4 ×2 = 244bit相当の乱数。外部crate追加なしで
             // 全プラットフォーム（Android含む）で生成できる。
             api_token: format!(
@@ -456,6 +591,7 @@ pub async fn serve(config: AppConfig, addr: std::net::SocketAddr) -> std::io::Re
     if !addr.ip().is_loopback() {
         eprintln!(
             "[警告] {addr} で待ち受けます。Host検証と起動時トークンはありますが、\
+             トークンは `/` を取得できる相手には読めるため認証にはならず、\
              ローカル以外へ公開する想定ではありません"
         );
     }

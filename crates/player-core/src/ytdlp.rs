@@ -251,39 +251,178 @@ pub fn extract_video_id(text: &str) -> Option<String> {
     None
 }
 
+/// IPv4 がグローバルに到達可能な通常アドレスかどうか。
+/// std の is_global が安定化していないため、IANA 特殊用途
+/// レジストリの非グローバル範囲を手で列挙する。
+fn is_global_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    !matches!(
+        (a, b, c),
+        (0, _, _)            // 0.0.0.0/8 ソフトウェア
+        | (10, _, _)         // プライベート
+        | (100, 64..=127, _) // 100.64.0.0/10 CGNAT
+        | (127, _, _)        // ループバック
+        | (169, 254, _)      // リンクローカル
+        | (172, 16..=31, _)  // プライベート
+        | (192, 0, 0)        // 192.0.0.0/24 IETF特殊用途
+        | (192, 0, 2)        // TEST-NET-1
+        | (192, 31, 196)     // AS112
+        | (192, 52, 193)     // AMT
+        | (192, 88, 99)      // 旧6to4リレー
+        | (192, 168, _)      // プライベート
+        | (192, 175, 48)     // AS112-v4
+        | (198, 18..=19, _)  // ベンチマーク
+        | (198, 51, 100)     // TEST-NET-2
+        | (203, 0, 113)      // TEST-NET-3
+        | (224..=255, _, _)  // マルチキャスト＋予約（broadcast含む）
+    )
+}
+
+/// IPv6 がグローバルに到達可能な通常アドレスかどうか。
+/// IPv4マップ／NAT64／6to4 のように IPv4 を埋め込む形式は、
+/// 埋め込まれた IPv4 の判定を引き継ぐ（::ffff:127.0.0.1 対策）。
+fn is_global_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    // ::ffff:a.b.c.d（IPv4マップ）と ::a.b.c.d（旧IPv4互換）
+    if let Some(v4) = v6.to_ipv4() {
+        return is_global_ipv4(v4);
+    }
+    let s = v6.segments();
+    // NAT64 64:ff9b::/96 と 64:ff9b:1::/48 は末尾32bitが IPv4
+    if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+    {
+        let v4 = std::net::Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            s[6] as u8,
+            (s[7] >> 8) as u8,
+            s[7] as u8,
+        );
+        return is_global_ipv4(v4);
+    }
+    // 6to4 2002::/16 は次の32bitが IPv4
+    if s[0] == 0x2002 {
+        let v4 = std::net::Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            s[1] as u8,
+            (s[2] >> 8) as u8,
+            s[2] as u8,
+        );
+        return is_global_ipv4(v4);
+    }
+    !(v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_unique_local()
+        || v6.is_unicast_link_local()
+        || v6.is_multicast()
+        // 100::/64 破棄専用、2001::/32 Teredo、2001:2::/48 ベンチマーク、
+        // 2001:db8::/32 ドキュメント、2001:10::/28・2001:20::/28 ORCHID、
+        // 5f00::/16 SRv6 SID、fec0::/10 旧サイトローカル
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        || (s[0] == 0x2001 && s[1] == 0x0000)
+        || (s[0] == 0x2001 && s[1] == 0x0002)
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
+        || s[0] == 0x5f00
+        || (s[0] & 0xffc0) == 0xfec0)
+}
+
+/// IP が公開接続先として妥当か（DNS解決結果のフィルタ用）。
+/// 198.18.0.0/15 だけは fake-IP プロキシ対策で通す（lib.rs 参照）。
+pub(crate) fn is_public_ip_for_dns(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            is_global_ipv4(v4) || matches!(v4.octets(), [198, 18..=19, _, _])
+        }
+        std::net::IpAddr::V6(v6) => is_global_ipv6(v6),
+    }
+}
+
 /// ホストが内部アドレス（ループバック／プライベート／リンクローカル／
 /// .local 等）かどうか。SSRF対策の判定に使う。
+/// 判定できない・怪しい形は内部扱い（fail-closed）にする:
+/// userinfo 混じり、空白・制御文字、単一ラベル、数値だけの表記
+/// （0x7f000001 / 2130706433 / 127.1 / 0177.0.0.1 等）など。
+/// ポート付きで渡された場合はポートを分離してホストだけ見るが、
+/// ポート自体の可否は呼び出し側（URL検証）で別に判定すること。
 pub(crate) fn is_private_host(host: &str) -> bool {
-    let host = host.trim().trim_matches(|c| c == '[' || c == ']');
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+    let host = host.trim();
+    // userinfo が混じった authority をホストとして渡すのは呼び出し側の
+    // バグか攻撃。素通しせず内部扱いにする。
+    if host.is_empty()
+        || host.contains('@')
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return true;
+    }
+    // [::1] / [::1]:port 形式
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, tail))
+                if tail.is_empty()
+                    || (tail.starts_with(':')
+                        && tail[1..].chars().all(|c| c.is_ascii_digit())) =>
+            {
+                inner
+            }
+            _ => return true,
+        }
+    } else if host.matches(':').count() == 1 {
+        // host:port 形式。ポートが数値でなければ怪しい形として弾く
+        let (h, port) = host.split_once(':').unwrap();
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        h
+    } else {
+        // 素の IPv6（コロン複数）か通常ホスト名
+        host
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
         return true;
     }
     if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_documentation()
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local()
-            }
+            std::net::IpAddr::V4(v4) => !is_global_ipv4(v4),
+            std::net::IpAddr::V6(v6) => !is_global_ipv6(v6),
         };
     }
-    // 0x7f000001 / 2130706433 のような数値表記も内部扱い
-    if lower.chars().all(|c| c.is_ascii_digit())
-        || lower.starts_with("0x")
-    {
+    // IPとして読めないのに数値ラベルだけ（127.1 / 0x7f.1 / 2130706433 /
+    // 017700000001 等）は、ブラウザやOSがIPとして解釈し得るため弾く
+    let numeric_label = |label: &str| {
+        !label.is_empty()
+            && (label.chars().all(|c| c.is_ascii_digit())
+                || label
+                    .strip_prefix("0x")
+                    .map(|hex| {
+                        !hex.is_empty()
+                            && hex.chars().all(|c| c.is_ascii_hexdigit())
+                    })
+                    .unwrap_or(false))
+    };
+    if lower.split('.').all(numeric_label) {
         return true;
     }
-    false
+    // 単一ラベル（nas / metadata 等）は内部ホスト名の可能性が高い
+    if !lower.contains('.') {
+        return true;
+    }
+    const INTERNAL_SUFFIXES: &[&str] = &[
+        ".localhost",
+        ".local",
+        ".internal",
+        ".intranet",
+        ".home",
+        ".lan",
+        ".corp",
+        ".localdomain",
+        ".onion",
+    ];
+    lower == "localhost"
+        || INTERNAL_SUFFIXES.iter().any(|s| lower.ends_with(s))
+        // アンダースコア入りホスト名は公開DNSでは不正。内部名とみなす
+        || lower.contains('_')
 }
 
 /// クエリの分類。URLは YouTube 系だけ許可し、それ以外は検索語。
@@ -973,9 +1112,11 @@ async fn innertube_search(
     if !resp.status().is_success() {
         return Err(format!("検索APIがエラーを返しました（{}）", resp.status()));
     }
-    let data: Value = resp
-        .json()
+    // 無制限に読まない（巨大応答・解凍爆弾対策）
+    let body = read_body_capped(resp, 8 * 1024 * 1024)
         .await
+        .map_err(|e| format!("検索APIの応答が読めません: {e}"))?;
+    let data: Value = serde_json::from_slice(&body)
         .map_err(|e| format!("検索APIの応答が読めません: {e}"))?;
     let mut out: Vec<Track> = Vec::new();
     collect_video_renderers(&data, n, &mut out);
@@ -1000,7 +1141,10 @@ pub async fn suggest_keywords(http: &reqwest::Client, query: &str) -> Vec<String
     if !resp.status().is_success() {
         return Vec::new();
     }
-    let Ok(data) = resp.json::<Value>().await else {
+    let Ok(body) = read_body_capped(resp, 1024 * 1024).await else {
+        return Vec::new();
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
         return Vec::new();
     };
     data.get(1)
@@ -1042,15 +1186,58 @@ pub async fn stream_url(config: &AppConfig, video_id: &str) -> Result<String, St
         .map(|l| l.trim())
         .find(|l| l.starts_with("https://"))
         .ok_or_else(|| "ストリームURLを取得できませんでした".to_string())?;
-    // googlevideo 等の https だけ許可（内部アドレスへの誘導防止）
-    let host = url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("");
-    if host.is_empty() || is_private_host(host) {
-        return Err("ストリームURLが不正です".to_string());
+    validate_stream_url(url).map(|u| u.to_string())
+}
+
+/// ストリーム直URLとして許可するホスト（サフィックス一致）。
+/// yt-dlp が YouTube から取る直URLは原則 googlevideo.com 配下。
+/// youtube.com はマニフェスト系、gvt1/gvt2 は Google の
+/// 動画配信キャッシュで、どちらも Google 管理下に限定する。
+/// googleusercontent.com のような利用者コンテンツ寄りの
+/// ホストは入れない（許可範囲を広げすぎない）。
+const STREAM_HOST_SUFFIXES: &[&str] = &[
+    "googlevideo.com",
+    "youtube.com",
+    "gvt1.com",
+    "gvt2.com",
+];
+
+/// ストリーム直URLを厳格に検証する。
+/// 文字列の前方一致ではなく URL としてパースし、userinfo と
+/// ポートをホストから分離した上で判定する
+/// （`https://googlevideo.com@127.0.0.1/` や
+/// `https://127.0.0.1:443@...` のような取り違え防止）。
+/// https のみ、userinfo 無し、ポートは無し／443 のみ、
+/// ホストは許可サフィックスの完全一致かサブドメインのみ。
+pub(crate) fn validate_stream_url(raw: &str) -> Result<reqwest::Url, String> {
+    let invalid = || "ストリームURLが不正です".to_string();
+    if raw.len() > 8192 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid());
     }
-    Ok(url.to_string())
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.port(), None | Some(443))
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    // IPリテラルは許可ホストになり得ないので、ドメイン形式だけ通す
+    let Some(host) = url.host_str() else {
+        return Err(invalid());
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_private_host(&host) {
+        return Err(invalid());
+    }
+    let allowed = STREAM_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")));
+    if !allowed {
+        return Err(invalid());
+    }
+    Ok(url)
 }
 
 fn runs_text(v: Option<&Value>) -> String {
@@ -1513,7 +1700,16 @@ pub async fn resolve_one(
     }
 }
 
-// ===== Invidious予備経路 =====
+// ===== Invidious予備経路（Materialious系を含む） =====
+//
+// Materialious 自体は Invidious のフロントエンド（Material Design
+// 風UI）で、独自APIは持たない。公式公開インスタンス
+// app.materialio.us の裏側で動いている Invidious が
+// https://invidious.materialio.us で、APIは通常の Invidious
+// 互換（/api/v1/...）なので、予備経路のインスタンス候補に
+// 優先候補として組み込む。もう1つの公開 Materialious
+// （materialious.einfachzocken.eu）は裏側 Invidious の
+// ホストが公表されていないため、推測で候補には入れない。
 
 /// インスタンス一覧は1時間キャッシュする（毎回取りに行かない）。
 fn instances_cache(
@@ -1525,16 +1721,25 @@ fn instances_cache(
 }
 
 /// インスタンスURLとして安全か（https・内部アドレスでない）。
+/// 文字列分解ではなく URL パースで userinfo／ポートを分離する。
+/// カスタムポートのインスタンスは実在するのでポート自体は許可するが、
+/// 接続先IPが内部なら DNS フィルタ（lib.rs）が最終的に弾く。
 fn valid_instance_uri(uri: &str) -> bool {
-    let Some(rest) = uri.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
+    if uri.len() > 2048 || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let host = authority.split(':').next().unwrap_or("");
-    !host.is_empty() && !is_private_host(host)
+    let Ok(url) = reqwest::Url::parse(uri) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url
+            .host_str()
+            .map(|host| !is_private_host(host))
+            .unwrap_or(false)
 }
 
 /// レスポンス本文を上限付きで読む（巨大JSON・gzip爆弾対策）。
@@ -1557,13 +1762,28 @@ pub(crate) async fn read_body_capped(
     Ok(body)
 }
 
+/// 予備経路で最初に試すインスタンス。
+/// 先頭は Materialious 公式（app.materialio.us）の裏側 Invidious。
+/// Materialious 自体にAPIは無く、これは Invidious 互換APIの候補。
+const PREFERRED_INVIDIOUS_INSTANCES: &[&str] = &[
+    "https://invidious.materialio.us",
+    "https://yt.chocolatemoo53.com",
+];
+
 async fn invidious_instances(http: &reqwest::Client) -> Vec<String> {
     if let Some((at, list)) = crate::lock(instances_cache()).as_ref() {
         if at.elapsed() < Duration::from_secs(3600) {
             return list.clone();
         }
     }
-    let mut instances = vec!["https://yt.chocolatemoo53.com".to_string()];
+    // 優先候補: Materialious 公式の裏側 Invidious を先頭に置く。
+    // api.invidious.io の一覧に載っていない／順序が後ろでも、
+    // 検索・ダウンロードの予備経路で最初に試される。
+    let mut instances: Vec<String> = PREFERRED_INVIDIOUS_INSTANCES
+        .iter()
+        .filter(|uri| valid_instance_uri(uri))
+        .map(|uri| uri.to_string())
+        .collect();
     if let Ok(resp) = http
         .get("https://api.invidious.io/instances.json")
         .timeout(Duration::from_secs(10))
@@ -2192,6 +2412,99 @@ printf '{"id":"dQw4w9WgXcQ","title":"Test Song","duration":213,"uploader":"Teste
             assert!(validate_query(good).is_ok(), "弾かれた: {good:?}");
             assert!(!is_url_like(good), "URL扱い: {good:?}");
         }
+    }
+
+    #[test]
+    fn private_host_and_stream_url_validation() {
+        // 内部アドレスの表記ゆれは全部弾く
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:443",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "198.18.0.1",
+            "224.0.0.1",
+            "::1",
+            "[::1]:443",
+            "::ffff:127.0.0.1",
+            "::ffff:7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::1",
+            "fe80::1",
+            "fd00::1",
+            "localhost",
+            "foo.localhost",
+            "nas.local",
+            "metadata.google.internal",
+            "nas",
+            "0x7f000001",
+            "2130706433",
+            "127.1",
+            "0177.0.0.1",
+            "user@127.0.0.1",
+            "googlevideo.com@127.0.0.1",
+            "",
+        ] {
+            assert!(is_private_host(host), "通ってしまった: {host:?}");
+        }
+        for host in ["example.com", "rr1---sn.googlevideo.com", "8.8.8.8"] {
+            assert!(!is_private_host(host), "弾かれた: {host:?}");
+        }
+        // DNS解決結果フィルタ: fake-IP範囲だけ例外的に通す
+        assert!(is_public_ip_for_dns("8.8.8.8".parse().unwrap()));
+        assert!(is_public_ip_for_dns("198.18.0.5".parse().unwrap()));
+        assert!(!is_public_ip_for_dns("192.168.1.1".parse().unwrap()));
+        assert!(!is_public_ip_for_dns("::ffff:127.0.0.1".parse().unwrap()));
+
+        // ストリーム直URL: 許可ホストの https だけ
+        for good in [
+            "https://rr3---sn-abc.googlevideo.com/videoplayback?id=x&itag=140",
+            "https://manifest.googlevideo.com/api/manifest/dash/id/x",
+            "https://www.youtube.com/api/manifest/dash/id/x",
+            "https://redirector.gvt1.com/videoplayback?id=x",
+            "https://rr3---sn-abc.googlevideo.com:443/videoplayback?id=x",
+        ] {
+            assert!(validate_stream_url(good).is_ok(), "弾かれた: {good}");
+        }
+        for bad in [
+            // userinfo でホストを取り違える形
+            "https://rr3.googlevideo.com@127.0.0.1/videoplayback",
+            "https://user:pass@rr3.googlevideo.com/videoplayback",
+            // ポート分離を誤魔化す形・非標準ポート
+            "https://rr3.googlevideo.com:8443/videoplayback",
+            "https://127.0.0.1:443/videoplayback",
+            // 許可外ホスト（サフィックスの前方一致で誤魔化す形含む）
+            "https://evil.example.com/videoplayback",
+            "https://googlevideo.com.evil.example.com/videoplayback",
+            "https://evilgooglevideo.com/videoplayback",
+            "https://lh3.googleusercontent.com/videoplayback",
+            // スキーム・IPリテラル・数値表記
+            "http://rr3.googlevideo.com/videoplayback",
+            "https://[::ffff:127.0.0.1]/videoplayback",
+            "https://0x7f000001/videoplayback",
+            "https://2130706433/videoplayback",
+        ] {
+            assert!(validate_stream_url(bad).is_err(), "通ってしまった: {bad}");
+        }
+
+        // InvidiousインスタンスURLも userinfo／内部を弾く
+        assert!(valid_instance_uri("https://invidious.materialio.us"));
+        assert!(!valid_instance_uri(
+            "https://invidious.materialio.us@127.0.0.1"
+        ));
+        assert!(!valid_instance_uri("https://127.0.0.1:8443"));
+        // Materialious系が優先候補の先頭にある
+        assert_eq!(
+            PREFERRED_INVIDIOUS_INSTANCES[0],
+            "https://invidious.materialio.us"
+        );
+        assert!(PREFERRED_INVIDIOUS_INSTANCES
+            .iter()
+            .all(|uri| valid_instance_uri(uri)));
     }
 
     #[tokio::test]
