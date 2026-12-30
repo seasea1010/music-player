@@ -1664,7 +1664,9 @@ function switchToCacheWhenReady(t,uid){
     const idx=queue.findIndex(x=>x.uid===uid);
     if(idx>=0) queue[idx]=Object.assign({},prepared,{uid});
     audio.src=mediaUrl(prepared);
+    applySpeed();
     const restore=()=>{
+      applySpeed();
       const cur2=current(); if(!cur2||cur2.uid!==uid) return;
       try{ audio.currentTime=Math.max(pos,audio.currentTime||0); }catch(e){}
       if(userPlayIntent&&audio.paused) audio.play().catch(()=>{});
@@ -2212,7 +2214,9 @@ function toggleShuffle(){
 function setSpeed(v){ speed=v; applySpeed(); renderSegs(); saveState(); }
 function effectiveSpeed(){ return eqMode==='nightcore'?Math.max(speed,1.25):speed; }
 function applySpeed(){
-  audio.playbackRate=effectiveSpeed();
+  // src差し替えでplaybackRateが1に戻るブラウザがあるため既定値も揃える
+  audio.defaultPlaybackRate=effectiveSpeed();
+  if(audio.playbackRate!==effectiveSpeed()) audio.playbackRate=effectiveSpeed();
   audio.preservesPitch=$('preservePitch').checked&&eqMode!=='nightcore';
   if('webkitPreservesPitch' in audio) audio.webkitPreservesPitch=audio.preservesPitch;
 }
@@ -2667,7 +2671,10 @@ audio.addEventListener('play',startLyricsSync);
 audio.addEventListener('playing',startLyricsSync);
 audio.addEventListener('pause',()=>updateLyricsHighlight(true));
 audio.addEventListener('seeked',()=>updateLyricsHighlight(true));
-audio.addEventListener('ratechange',startLyricsSync);
+audio.addEventListener('ratechange',()=>{
+  if(Math.abs(audio.playbackRate-effectiveSpeed())>0.001) applySpeed();
+  startLyricsSync();
+});
 audio.addEventListener('loadedmetadata',()=>updateLyricsHighlight(true));
 function openLyricsFull(){ captureLyricsScroll(); $('lyricsFull').classList.add('open'); renderLyrics(); requestAnimationFrame(()=>restoreLyricsScroll()); }
 function closeLyricsFull(){ captureLyricsScroll(); $('lyricsFull').classList.remove('open'); requestAnimationFrame(()=>restoreLyricsScroll()); }
