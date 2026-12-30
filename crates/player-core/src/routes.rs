@@ -464,7 +464,14 @@ async fn api_search(
         .acquire()
         .await
         .expect("semaphore closed");
-    match ytdlp::search_tracks(&state.config, &state.http, q, 12).await {
+    // 全体上限。どの経路で詰まってもフロントを待たせ続けない
+    let search = tokio::time::timeout(
+        std::time::Duration::from_secs(50),
+        ytdlp::search_tracks(&state.config, &state.http, q, 12),
+    )
+    .await
+    .unwrap_or_else(|_| Err("検索がタイムアウトしました。もう一度試してね".to_string()));
+    match search {
         Ok(tracks) => {
             let value = serde_json::to_value(&tracks).unwrap_or_else(|_| json!([]));
             state.search_cache.put(key, value.clone());
@@ -500,7 +507,13 @@ async fn api_suggest(
     let Ok(_permit) = state.ytdlp_semaphore.try_acquire() else {
         return ok(json!({ "items": [] }));
     };
-    match ytdlp::search_tracks(&state.config, &state.http, q, 6).await {
+    let search = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        ytdlp::search_tracks(&state.config, &state.http, q, 6),
+    )
+    .await
+    .unwrap_or_else(|_| Err("timeout".to_string()));
+    match search {
         Ok(tracks) => {
             let items: Vec<Value> = tracks
                 .iter()

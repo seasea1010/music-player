@@ -923,6 +923,7 @@ async fn flat_list(
     config: &AppConfig,
     target: &str,
     extra: &[&str],
+    timeout: Duration,
 ) -> Result<(Vec<Value>, Option<String>), String> {
     let mut args = common_args(config, "default,android");
     args.extend(
@@ -939,8 +940,125 @@ async fn flat_list(
     args.extend(extra.iter().map(|s| s.to_string()));
     args.push("--".to_string());
     args.push(target.to_string());
-    let stdout = run_ytdlp(config, &args, Duration::from_secs(90)).await?;
+    let stdout = run_ytdlp(config, &args, timeout).await?;
     Ok(parse_flat_entries(&stdout))
+}
+
+
+/// YouTube 内部API（Innertube）検索。yt-dlp 子プロセスも JS ランタイムも
+/// 要らず、通常1〜2秒で返る。Mac 実機で yt-dlp 検索が返らなかった
+/// （sidecar/JSチャレンジ/remote-components のどこかで詰まる）ため、
+/// 検索の主経路はこちらにし、yt-dlp は予備に回す。
+async fn innertube_search(
+    http: &reqwest::Client,
+    query: &str,
+    n: usize,
+) -> Result<Vec<Track>, String> {
+    let body = json!({
+        "context": {"client": {
+            "clientName": "WEB",
+            "clientVersion": "2.20250101.00.00",
+            "hl": "ja", "gl": "JP"
+        }},
+        "query": query
+    });
+    let resp = http
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header("User-Agent", BROWSER_UA)
+        .timeout(Duration::from_secs(12))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("検索APIに接続できません: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("検索APIがエラーを返しました（{}）", resp.status()));
+    }
+    let data: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("検索APIの応答が読めません: {e}"))?;
+    let mut out: Vec<Track> = Vec::new();
+    collect_video_renderers(&data, n, &mut out);
+    if out.is_empty() {
+        Err("検索結果がありませんでした".to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+fn runs_text(v: Option<&Value>) -> String {
+    let Some(v) = v else { return String::new() };
+    if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
+        return s.to_string();
+    }
+    v.get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|r| r.get("text").and_then(Value::as_str))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_length_text(s: &str) -> f64 {
+    let mut total = 0f64;
+    for part in s.split(':') {
+        let Ok(v) = part.trim().parse::<f64>() else { return 0.0 };
+        total = total * 60.0 + v;
+    }
+    sane_duration(Some(total))
+}
+
+fn collect_video_renderers(v: &Value, n: usize, out: &mut Vec<Track>) {
+    if out.len() >= n {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(id) = vr.get("videoId").and_then(Value::as_str) {
+                    if is_video_id(id) && !out.iter().any(|t| t.video_id == id) {
+                        let title = runs_text(vr.get("title"));
+                        let artist = runs_text(
+                            vr.get("ownerText").or_else(|| vr.get("longBylineText")),
+                        );
+                        let duration = parse_length_text(&runs_text(vr.get("lengthText")));
+                        let thumb = vr
+                            .get("thumbnail")
+                            .and_then(|t| t.get("thumbnails"))
+                            .and_then(Value::as_array)
+                            .and_then(|t| t.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        out.push(Track::youtube_stub(
+                            id,
+                            &trunc(if title.is_empty() { "不明" } else { &title }, 1000),
+                            duration,
+                            &trunc(&artist, 500),
+                            &sane_thumbnail(thumb),
+                        ));
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_video_renderers(child, n, out);
+                if out.len() >= n {
+                    return;
+                }
+            }
+        }
+        Value::Array(list) => {
+            for child in list {
+                collect_video_renderers(child, n, out);
+                if out.len() >= n {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 pub async fn search_tracks(
@@ -957,7 +1075,21 @@ pub async fn search_tracks(
         return Err("URLは検索ではなく再生・追加から入力してね".to_string());
     }
     let n = n.clamp(1, 50);
-    match flat_list(config, &format!("ytsearch{n}:{query}"), &[]).await {
+    // 主経路: Innertube（速い・JSランタイム不要）。
+    // 予備: yt-dlp（30秒上限）→ Invidious。合計でもフロントの
+    // タイムアウト内に収まるよう各段に上限を付ける。
+    match innertube_search(http, query, n).await {
+        Ok(tracks) => return Ok(tracks),
+        Err(e) => eprintln!("[検索] Innertube失敗、yt-dlpを試します: {e}"),
+    }
+    match flat_list(
+        config,
+        &format!("ytsearch{n}:{query}"),
+        &[],
+        Duration::from_secs(30),
+    )
+    .await
+    {
         Ok((entries, _)) => {
             let tracks: Vec<Track> = entries.iter().filter_map(entry_to_track).collect();
             if !tracks.is_empty() {
@@ -982,7 +1114,7 @@ pub async fn resolve_playlist(
     }
     let target = normalize_query(query);
     let (entries, title) =
-        flat_list(config, &target, &["--playlist-end", "200"]).await?;
+        flat_list(config, &target, &["--playlist-end", "200"], Duration::from_secs(90)).await?;
     let mut tracks = Vec::new();
     for e in &entries {
         let Some(stub) = entry_to_track(e) else {
@@ -1285,7 +1417,7 @@ pub async fn resolve_one(
         }
     } else if !youtube {
         // 検索はまず軽い取得でIDだけ取り、キャッシュがあれば即追加
-        if let Ok((entries, _)) = flat_list(config, &format!("ytsearch1:{query}"), &[]).await {
+        if let Ok((entries, _)) = flat_list(config, &format!("ytsearch1:{query}"), &[], Duration::from_secs(30)).await {
             if let Some(first) = entries.first().and_then(entry_to_track) {
                 if let Some(cached) = cached_track(config, &first.video_id) {
                     return Ok(cached);
