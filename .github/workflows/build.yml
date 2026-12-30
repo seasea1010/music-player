@@ -84,8 +84,8 @@ jobs:
             label: x86_64-pc-windows-msvc
             targets: x86_64-pc-windows-msvc
           - os: macos-latest
-            label: aarch64-apple-darwin + x86_64-apple-darwin
-            targets: aarch64-apple-darwin x86_64-apple-darwin
+            label: aarch64-apple-darwin
+            targets: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -244,16 +244,6 @@ jobs:
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/aarch64-apple-darwin/release/bundle/*.app.zip
           if-no-files-found: error
-      - name: 成果物をアップロード（Mac x86_64）
-        if: startsWith(matrix.os, 'macos')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: music-player-mac-x64
-          path: |
-            src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-            src-tauri/target/x86_64-apple-darwin/release/bundle/*.app.zip
-          if-no-files-found: error
-
   android:
     name: android (arm64-v8a)
     runs-on: ubuntu-24.04
@@ -513,8 +503,9 @@ jobs:
           # Mac DMG（arm64 / x64）
           for pair in "music-player-mac-arm64:mac-arm64" "music-player-mac-x64:mac-x64"; do
             dir="${pair%%:*}"; label="${pair##*:}"
+            [ -d "dist/$dir" ] || continue
             dmg="$(find "dist/$dir" -name '*.dmg' | head -n1)"
-            test -n "$dmg"
+            [ -n "$dmg" ] || continue
             cp "$dmg" "release-assets/Music-Player-${label}.dmg"
             appzip="$(find "dist/$dir" -name '*.app.zip' | head -n1 || true)"
             if [ -n "$appzip" ]; then
@@ -544,7 +535,6 @@ jobs:
           notes="Music Player 開発ビルド #${{ github.run_number }}（commit ${{ github.sha }}）
 
           - Mac (Apple Silicon / M1等): Music-Player-mac-arm64.dmg
-          - Mac (Intel): Music-Player-mac-x64.dmg
           - Windows: Music-Player-windows-x64-setup.exe
           - Android: Music-Player-android-arm64.apk（デバッグ署名・動作確認用）
 
